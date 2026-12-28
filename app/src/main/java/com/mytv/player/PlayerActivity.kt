@@ -34,6 +34,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.text.SimpleDateFormat
+import java.util.Date
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
@@ -100,7 +102,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var rootLayout: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var subtitleOverlay: SubtitleOverlayView
+    private lateinit var topTelemetryContainer: LinearLayout
     private lateinit var topTelemetryBar: TextView
+    private lateinit var topClockText: TextView
+    private val clockFmt = SimpleDateFormat("HH:mm", Locale.US)
     private lateinit var alertBanner: TextView
     private lateinit var seekPreviewBox: LinearLayout
     private lateinit var seekPreviewDelta: TextView
@@ -384,10 +389,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(subtitleOverlay)
 
-        topTelemetryBar = TextView(this).apply {
-            text = I18n.t("正在准备播放...", "Preparing playback...")
-            textSize = 13f
-            setTextColor(Color.WHITE)
+        topTelemetryContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#B3000000"))
             setPadding(
                 UiKit.dp(this@PlayerActivity, 20),
@@ -402,8 +406,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             )
             visibility = View.VISIBLE
         }
+
+        topTelemetryBar = TextView(this).apply {
+            text = I18n.t("正在准备播放...", "Preparing playback...")
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = UiKit.dp(this@PlayerActivity, 16)
+            }
+        }
+        topClockText = TextView(this).apply {
+            text = clockFmt.format(Date())
+            textSize = 15f
+            setTextColor(Color.parseColor("#E3F2FD"))
+            isSingleLine = true
+        }
+        topTelemetryContainer.addView(topTelemetryBar)
+        topTelemetryContainer.addView(topClockText)
         topBarSource = TopBarSource.INITIAL
-        rootLayout.addView(topTelemetryBar)
+        rootLayout.addView(topTelemetryContainer)
 
         alertBanner = TextView(this).apply {
             textSize = 14f
@@ -2472,7 +2495,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateTelemetryText() {
-        if (topTelemetryBar.visibility != View.VISIBLE) return
+        if (topTelemetryContainer.visibility != View.VISIBLE) return
+        topClockText.text = clockFmt.format(Date())
         val w = if (videoWidth > 0) videoWidth else headerInfo.width
         val h = if (videoHeight > 0) videoHeight else headerInfo.height
         val resPart = if (w > 0 && h > 0) "${w}×${h}" else I18n.t("探测中", "Probing")
