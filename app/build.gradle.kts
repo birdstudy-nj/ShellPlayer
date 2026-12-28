@@ -3,7 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 5
+// ===== 统一版本号：发新版只需改这一行 =====
+val appVersionName = "1.0.0"
+
+// 内部 versionCode 由云端编译次数自动递增，保证每次都能直接覆盖安装
+val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 1
 val fixedKeystore = rootProject.file("fixed-debug.keystore")
 val defaultTmdbKey = (System.getenv("DEFAULT_TMDB_API_KEY") ?: "")
     .trim()
@@ -19,7 +23,7 @@ android {
         minSdk = 19
         targetSdk = 34
         versionCode = buildNum
-        versionName = "1.0.$buildNum"
+        versionName = appVersionName
         multiDexEnabled = true
 
         buildConfigField("String", "DEFAULT_TMDB_API_KEY", "\"$defaultTmdbKey\"")
@@ -43,6 +47,13 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+        }
+    }
+
+    applicationVariants.all {
+        outputs.all {
+            val output = this as? com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            output?.outputFileName = "ShellPlayer-v$appVersionName.apk"
         }
     }
 
