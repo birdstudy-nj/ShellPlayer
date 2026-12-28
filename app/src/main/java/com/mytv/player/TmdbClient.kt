@@ -125,7 +125,8 @@ object TmdbClient {
         val candidates = MovieNameCleaner.extractCandidates(fileName, parentFolderName)
         if (candidates.isEmpty()) return null
 
-        val cacheKey = "v1_${candidates.first().title}_${candidates.first().year ?: ""}"
+        val tmdbLang = if (I18n.isChinese()) "zh-CN" else "en-US"
+        val cacheKey = "v2_${tmdbLang}_${candidates.first().title}_${candidates.first().year ?: ""}"
         val cacheFile = TempCacheManager.fileFor(context, cacheKey, "json", prefix = "tmdb")
 
         if (cacheFile.exists() && cacheFile.length() > 4) {
@@ -138,11 +139,11 @@ object TmdbClient {
             }
         }
 
-        val apiBase = resolveApiBase(AppStore.getSettings(context).tmdbProxyHost)
+        val apiBase = "https://api.themoviedb.org"
         var best: TmdbMovieInfo? = null
 
         for (cand in candidates.take(4)) {
-            best = searchOnce(apiBase, apiKey, cand.title, cand.year)
+            best = searchOnce(apiBase, apiKey, cand.title, cand.year, tmdbLang)
             if (best != null) break
         }
 
@@ -163,28 +164,20 @@ object TmdbClient {
             return decodeSampled(file)
         }
 
-        val proxyHost = AppStore.getSettings(context).tmdbProxyHost.trim()
-        val urls = mutableListOf("https://image.tmdb.org/t/p/w342$posterPath")
-        if (proxyHost.isNotBlank()) {
-            val base = normalizeHost(proxyHost)
-            urls.add(0, "$base/t/p/w342$posterPath")
-        }
-
-        for (u in urls) {
-            try {
-                val req = Request.Builder().url(u).get().build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bytes = resp.body()?.bytes()
-                        if (bytes != null && bytes.size > 256) {
-                            file.writeBytes(bytes)
-                            TempCacheManager.enforceLimit(context)
-                            return decodeSampled(file)
-                        }
+        val url = "https://image.tmdb.org/t/p/w342$posterPath"
+        try {
+            val req = Request.Builder().url(url).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bytes = resp.body()?.bytes()
+                    if (bytes != null && bytes.size > 256) {
+                        file.writeBytes(bytes)
+                        TempCacheManager.enforceLimit(context)
+                        return decodeSampled(file)
                     }
                 }
-            } catch (_: Exception) {
             }
+        } catch (_: Exception) {
         }
         return null
     }
@@ -198,11 +191,17 @@ object TmdbClient {
         }
     }
 
-    private fun searchOnce(apiBase: String, apiKey: String, query: String, year: String?): TmdbMovieInfo? {
+    private fun searchOnce(
+        apiBase: String,
+        apiKey: String,
+        query: String,
+        year: String?,
+        tmdbLang: String
+    ): TmdbMovieInfo? {
         return try {
             val q = URLEncoder.encode(query, "UTF-8")
             val yParam = if (!year.isNullOrBlank()) "&year=$year" else ""
-            val url = "$apiBase/3/search/movie?api_key=$apiKey&language=zh-CN&include_adult=false&query=$q$yParam"
+            val url = "$apiBase/3/search/movie?api_key=$apiKey&language=$tmdbLang&include_adult=false&query=$q$yParam"
             val req = Request.Builder().url(url).get().build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -229,20 +228,6 @@ object TmdbClient {
             }
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun resolveApiBase(proxyHost: String): String {
-        val p = proxyHost.trim()
-        return if (p.isBlank()) "https://api.themoviedb.org" else normalizeHost(p)
-    }
-
-    private fun normalizeHost(raw: String): String {
-        val clean = raw.trim().trimEnd('/')
-        return if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
-            clean
-        } else {
-            "https://$clean"
         }
     }
 }
