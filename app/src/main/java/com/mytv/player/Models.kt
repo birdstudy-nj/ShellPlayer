@@ -62,7 +62,7 @@ data class SubtitleSettings(
     val bottomMarginPercent: Int = 8,  // 2 ~ 45
     val colorIndex: Int = 0,           // 0=白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
     val strokeMode: Int = 1,           // 0=无, 1=细描边, 2=粗描边
-    val bgMode: Int = 1,               // 0=无背景, 1=半透明黑, 2=深黑底框
+    val bgMode: Int = 0,               // 0=无背景, 1=半透明黑, 2=深黑底框
     val preserveAssStyle: Boolean = true
 ) {
     fun colorValue(): Int = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
@@ -528,7 +528,7 @@ object AppStore {
             bottomMarginPercent = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45),
             colorIndex = p.getInt(KEY_SUB_COLOR, 0).coerceIn(0, SubtitleSettings.COLOR_VALUES.lastIndex),
             strokeMode = p.getInt(KEY_SUB_STROKE, 1).coerceIn(0, 2),
-            bgMode = p.getInt(KEY_SUB_BG, 1).coerceIn(0, 2),
+            bgMode = p.getInt(KEY_SUB_BG, 0).coerceIn(0, 2),
             preserveAssStyle = p.getBoolean(KEY_SUB_ASS, true)
         )
     }
