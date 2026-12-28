@@ -12,14 +12,23 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
+import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 object AdaptiveCacheProxy {
 
-    private const val CHUNK_SIZE = 512 * 1024 // 512KB 大块预读，对抗 VPN 高延迟
+    private const val CHUNK_SIZE = 512 * 1024       // 保持 512KB 块大小，兼顾 VPN 吞吐与定位粒度
+    private const val STREAM_SUB_READ = 32 * 1024   // 32KB 渐进吐出，Seek 后首批数据毫秒级返回
+    private const val MAX_CONSECUTIVE_ZERO_READS = 10
+
+    private data class RangeParseResult(
+        val isRangeRequest: Boolean,
+        val valid: Boolean,
+        val start: Long,
+        val end: Long
+    )
 
     private var serverSocket: ServerSocket? = null
     private var port: Int = -1
@@ -28,6 +37,9 @@ object AdaptiveCacheProxy {
 
     @Volatile
     private var activeSession: StreamSession? = null
+
+    @Volatile
+    private var lastHttpExchange: String = ""
 
     @Synchronized
     fun ensureStarted(): Int {
@@ -98,8 +110,60 @@ object AdaptiveCacheProxy {
 
     fun currentStats(): CacheStats? = activeSession?.snapshotStats()
 
+    fun lastHttpDiag(): String = lastHttpExchange
+
+    private fun parseRangeHeader(rangeHeader: String?, total: Long): RangeParseResult {
+        if (rangeHeader.isNullOrBlank()) {
+            return RangeParseResult(isRangeRequest = false, valid = true, start = 0L, end = total - 1)
+        }
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) {
+            // 非 bytes 单位按 RFC 7233 忽略 Range，回退完整文件响应
+            return RangeParseResult(isRangeRequest = false, valid = true, start = 0L, end = total - 1)
+        }
+        val spec = trimmed.substring(6).substringBefore(",").trim()
+        val dash = spec.indexOf('-')
+        if (dash < 0) {
+            return RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
+        }
+
+        val sPart = spec.substring(0, dash).trim()
+        val ePart = spec.substring(dash + 1).trim()
+
+        if (sPart.isEmpty() && ePart.isEmpty()) {
+            return RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
+        }
+
+        return if (sPart.isNotEmpty()) {
+            val parsedStart = sPart.toLongOrNull()
+            if (parsedStart == null || parsedStart < 0L || parsedStart >= total) {
+                RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
+            } else if (ePart.isEmpty()) {
+                RangeParseResult(isRangeRequest = true, valid = true, start = parsedStart, end = total - 1)
+            } else {
+                val parsedEnd = ePart.toLongOrNull()
+                if (parsedEnd == null || parsedEnd < parsedStart) {
+                    RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
+                } else {
+                    val clampedEnd = parsedEnd.coerceAtMost(total - 1)
+                    RangeParseResult(isRangeRequest = true, valid = true, start = parsedStart, end = clampedEnd)
+                }
+            }
+        } else {
+            // suffix-byte-range-spec: bytes=-500
+            val suffixLen = ePart.toLongOrNull()
+            if (suffixLen == null || suffixLen <= 0L) {
+                RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
+            } else {
+                val start = (total - suffixLen).coerceAtLeast(0L)
+                RangeParseResult(isRangeRequest = true, valid = true, start = start, end = total - 1)
+            }
+        }
+    }
+
     private fun handleClient(socket: Socket) {
         var attachedSession: StreamSession? = null
+        var myGen = -1L
         try {
             socket.soTimeout = 30_000
             val input = socket.getInputStream()
@@ -134,41 +198,28 @@ object AdaptiveCacheProxy {
                 return
             }
 
-            var rangeStart = 0L
-            var rangeEnd = total - 1
-            var isRangeRequest = false
-
             val rangeHeader = headers["range"]
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                isRangeRequest = true
-                val spec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
-                val dash = spec.indexOf('-')
-                if (dash >= 0) {
-                    val sPart = spec.substring(0, dash).trim()
-                    val ePart = spec.substring(dash + 1).trim()
-                    if (sPart.isNotEmpty()) {
-                        rangeStart = sPart.toLongOrNull()?.coerceIn(0L, total - 1) ?: 0L
-                        if (ePart.isNotEmpty()) {
-                            rangeEnd = ePart.toLongOrNull()?.coerceIn(rangeStart, total - 1) ?: (total - 1)
-                        }
-                    } else if (ePart.isNotEmpty()) {
-                        val suffixLen = ePart.toLongOrNull() ?: 0L
-                        rangeStart = (total - suffixLen).coerceAtLeast(0L)
-                    }
-                }
+            val parsedRange = parseRangeHeader(rangeHeader, total)
+            if (!parsedRange.valid) {
+                lastHttpExchange = "$method(${rangeHeader ?: ""})->416"
+                writeRangeNotSatisfiable(output, total)
+                return
             }
 
+            val rangeStart = parsedRange.start
+            val rangeEnd = parsedRange.end
             val contentLen = (rangeEnd - rangeStart + 1).coerceAtLeast(0L)
             val mime = MediaFormats.mimeType(session.fileName)
 
-            // 关键修复：Android 5.0+ MediaHTTPConnection 在 200 OK 时走 32 位 getContentLength()，
-            // 对 >2GB 视频会溢出返回 -1，导致无法用 MKV Cues 跳转、拖动 1 小时变成从头线性硬扫。
-            // 强制返回 206 + Content-Range 可触发系统 64 位 Long.parseLong 精确解析大文件长度。
+            // Android 5.0+ MediaHTTPConnection 在 200 OK 时调用 32 位 getContentLength()，
+            // 对 >2GB 文件会溢出返回 -1；强制返回 206 + Content-Range 触发 64 位 Long.parseLong 解析。
             val forcePartialForLargeFile =
-                !isRangeRequest &&
+                !parsedRange.isRangeRequest &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP &&
                 total > Int.MAX_VALUE.toLong()
-            val usePartial = isRangeRequest || forcePartialForLargeFile
+            val usePartial = parsedRange.isRangeRequest || forcePartialForLargeFile
+            val statusCode = if (usePartial) 206 else 200
+            lastHttpExchange = "$method(${rangeHeader ?: "no-Range"})->$statusCode@${rangeStart / (1024 * 1024)}M"
 
             val respHeader = StringBuilder()
             if (usePartial) {
@@ -186,15 +237,15 @@ object AdaptiveCacheProxy {
 
             if (method == "HEAD") return
 
-            // 末尾索引探测（MKV Cues / MP4 moov）：独立通道直读，不打断主预读游标
+            // 末尾索引探测（MKV Cues / MP4 moov）：独立通道直读，不扰动主预读游标
             if (session.isTailProbe(rangeStart, contentLen)) {
                 session.serveTailDirectly(rangeStart, contentLen, output)
                 return
             }
 
-            // 新主连接抢占：立即断开残留旧连接，并立刻将预读游标切到目标 Seek 位置
+            // 原子抢占主播放连接，并经统一调度入口抢占底层过期预读任务
             attachedSession = session
-            val myGen = session.activateMainClient(socket, rangeStart)
+            myGen = session.activateMainClient(socket, rangeStart)
 
             val buf = ByteArray(64 * 1024)
             var pos = rangeStart
@@ -210,7 +261,9 @@ object AdaptiveCacheProxy {
             output.flush()
         } catch (_: Exception) {
         } finally {
-            attachedSession?.clearMainClient(socket)
+            if (attachedSession != null && myGen >= 0L) {
+                attachedSession.clearMainClient(socket, myGen)
+            }
             try { socket.close() } catch (_: Exception) {}
         }
     }
@@ -234,6 +287,15 @@ object AdaptiveCacheProxy {
         output.flush()
     }
 
+    private fun writeRangeNotSatisfiable(output: OutputStream, total: Long) {
+        val header = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+            "Content-Range: bytes */$total\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(header.toByteArray(Charsets.US_ASCII))
+        output.flush()
+    }
+
     private class StreamSession(
         val token: String,
         private val context: Context,
@@ -249,8 +311,20 @@ object AdaptiveCacheProxy {
         private val diskLock = Any()
         private val clientLock = Any()
         private val closed = AtomicBoolean(false)
-        private val activeMainGen = AtomicLong(0L)
+
+        // 主播放连接代数与 Socket 严格在同一把 clientLock 下原子更新
+        @Volatile private var currentMainGen: Long = 0L
         private var activeMainSocket: Socket? = null
+
+        // Seek 调度与底层远程流抢占状态（均在 lock 保护下读写）
+        private var seekGeneration: Long = 0L
+        private var fetchingChunkIdx: Long = -1L     // 进入远程 open/seek 前即登记，堵死 activeChunkIdx==-1 漏判窗口
+        private var activeFetchStream: RandomAccessStream? = null
+        private var activeChunkIdx: Long = -1L
+        private var activeChunkBuf: ByteArray? = null
+        private var activeChunkExpected: Int = 0
+        private var activeChunkFilled: Int = 0
+        @Volatile private var lastSeekTimeMs: Long = 0L
 
         private val totalChunks: Long = (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE
 
@@ -259,7 +333,7 @@ object AdaptiveCacheProxy {
             Thread(r, "ShellSubSniff").apply { isDaemon = true }
         }
 
-        // 兼容低内存安卓 4.4.2 盒子：按最大堆内存 20% 封顶（最低 6MB，常规设备保持 20MB）
+        // 兼容低内存安卓 4.4.2：按最大堆内存 20% 封顶（最低 6MB，常规设备保持 20MB）
         @Volatile private var tier: Int = 1
         @Volatile private var maxChunks: Int = computeInitialTier1Chunks()
         @Volatile private var lastUpgradeTimeMs: Long = System.currentTimeMillis()
@@ -271,11 +345,14 @@ object AdaptiveCacheProxy {
 
         private val ramChunks = LinkedHashMap<Long, ByteArray>(64, 0.75f, false)
 
+        // T3 外接 U 盘环形缓存 + 槽位回收队列 + 原子 Pin 锁
         private var usbFile: File? = null
         private var usbRaf: RandomAccessFile? = null
         private var usbSlotCount: Int = 600 // 300MB
         private val usbChunkToSlot = LinkedHashMap<Long, Int>(600, 0.75f, false)
         private val usbChunkLen = HashMap<Long, Int>(600)
+        private val freeUsbSlots = ArrayDeque<Int>()
+        private val pinnedUsbSlots = HashMap<Int, Int>()
         private var nextFreeSlot: Int = 0
 
         @Volatile private var speedBytesPerSec: Long = 0L
@@ -294,32 +371,89 @@ object AdaptiveCacheProxy {
 
         fun isClosed(): Boolean = closed.get()
 
-        fun isCurrentMainClient(gen: Long): Boolean = activeMainGen.get() == gen
+        fun isCurrentMainClient(gen: Long): Boolean = currentMainGen == gen
 
         fun activateMainClient(socket: Socket, rangeStart: Long): Long {
-            val gen = activeMainGen.incrementAndGet()
+            val gen: Long
             val prev: Socket?
             synchronized(clientLock) {
+                gen = currentMainGen + 1L
+                currentMainGen = gen
                 prev = activeMainSocket
                 activeMainSocket = socket
             }
             if (prev != null && prev !== socket) {
                 try { prev.close() } catch (_: Exception) {}
             }
-            val startChunk = (rangeStart / CHUNK_SIZE).coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
-            synchronized(lock) {
-                readChunkCursor = startChunk
-                lastReadOffset = rangeStart
-                lock.notifyAll()
+            val streamToAbort = synchronized(lock) {
+                scheduleTargetPositionLocked(rangeStart, forcePreempt = true)
             }
+            streamToAbort?.abort()
             return gen
         }
 
-        fun clearMainClient(socket: Socket) {
+        fun clearMainClient(socket: Socket, gen: Long) {
             synchronized(clientLock) {
-                if (activeMainSocket === socket) {
+                if (currentMainGen == gen && activeMainSocket === socket) {
                     activeMainSocket = null
                 }
+            }
+        }
+
+        /**
+         * 统一 Seek / 位置调度入口（供 activateMainClient 与 readAt 共用）：
+         * 返回需要在锁外立即 abort() 的过期远程流（若无需中断则返回 null）。
+         */
+        private fun scheduleTargetPositionLocked(offset: Long, forcePreempt: Boolean): RandomAccessStream? {
+            val targetChunk = (offset / CHUNK_SIZE).coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
+            val prevCursor = readChunkCursor
+            readChunkCursor = targetChunk
+            lastReadOffset = offset
+            if (targetChunk >= 4) playbackStarted = true
+
+            val alreadyCached = hasChunkLocked(targetChunk)
+            val isFetchingTarget = (fetchingChunkIdx == targetChunk)
+
+            var streamToAbort: RandomAccessStream? = null
+            if (!alreadyCached && !isFetchingTarget) {
+                val fetchingOther = (fetchingChunkIdx != -1L)
+                val jumpedFar = fetchingOther &&
+                    (targetChunk < fetchingChunkIdx || targetChunk > fetchingChunkIdx + 1)
+
+                if (forcePreempt || jumpedFar) {
+                    if (fetchingOther || targetChunk != prevCursor || forcePreempt) {
+                        seekGeneration++
+                        lastSeekTimeMs = System.currentTimeMillis()
+                        streamToAbort = activeFetchStream
+                        activeFetchStream = null
+                        fetchingChunkIdx = -1L
+                        clearActiveChunkLocked()
+                    }
+                }
+            }
+            lock.notifyAll()
+            return streamToAbort
+        }
+
+        private fun clearActiveChunkLocked() {
+            activeChunkIdx = -1L
+            activeChunkBuf = null
+            activeChunkExpected = 0
+            activeChunkFilled = 0
+        }
+
+        private fun pinUsbSlotLocked(slot: Int) {
+            pinnedUsbSlots[slot] = (pinnedUsbSlots[slot] ?: 0) + 1
+        }
+
+        private fun unpinUsbSlotLocked(slot: Int) {
+            val cur = pinnedUsbSlots[slot] ?: return
+            if (cur <= 1) pinnedUsbSlots.remove(slot) else pinnedUsbSlots[slot] = cur - 1
+        }
+
+        private fun unpinUsbSlot(slot: Int) {
+            synchronized(lock) {
+                unpinUsbSlotLocked(slot)
             }
         }
 
@@ -348,18 +482,16 @@ object AdaptiveCacheProxy {
         private fun replayCachedChunks(target: MkvLiveSubtitleSniffer) {
             try {
                 val ramSnap: List<Pair<Long, ByteArray>>
-                val usbSnap: List<Triple<Long, Int, Int>>
+                val usbKeys: List<Long>
                 synchronized(lock) {
                     if (tier == 3 && usbRaf != null) {
                         ramSnap = emptyList()
-                        usbSnap = usbChunkToSlot.entries
-                            .sortedBy { it.key }
-                            .map { Triple(it.key, it.value, usbChunkLen[it.key] ?: 0) }
+                        usbKeys = usbChunkToSlot.keys.sorted()
                     } else {
                         ramSnap = ramChunks.entries
                             .sortedBy { it.key }
                             .map { it.key to it.value.copyOf() }
-                        usbSnap = emptyList()
+                        usbKeys = emptyList()
                     }
                 }
 
@@ -368,18 +500,36 @@ object AdaptiveCacheProxy {
                     try { target.onChunk(idx * CHUNK_SIZE, bytes) } catch (_: Exception) {}
                 }
 
-                for ((idx, slot, len) in usbSnap) {
-                    if (closed.get() || sniffer !== target || len <= 0) return
-                    val buf = ByteArray(len)
-                    val ok = synchronized(diskLock) {
-                        val raf = usbRaf ?: return@synchronized false
-                        try {
-                            raf.seek(slot.toLong() * CHUNK_SIZE)
-                            raf.readFully(buf, 0, len)
-                            true
-                        } catch (_: Exception) {
-                            false
+                for (idx in usbKeys) {
+                    if (closed.get() || sniffer !== target) return
+                    var pinnedSlot = -1
+                    var len = 0
+                    synchronized(lock) {
+                        val s = usbChunkToSlot[idx]
+                        if (s != null) {
+                            val l = usbChunkLen[idx] ?: 0
+                            if (l > 0) {
+                                pinnedSlot = s
+                                len = l
+                                pinUsbSlotLocked(s)
+                            }
                         }
+                    }
+                    if (pinnedSlot < 0) continue
+                    val buf = ByteArray(len)
+                    val ok = try {
+                        synchronized(diskLock) {
+                            val raf = usbRaf ?: return@synchronized false
+                            try {
+                                raf.seek(pinnedSlot.toLong() * CHUNK_SIZE)
+                                raf.readFully(buf, 0, len)
+                                true
+                            } catch (_: Exception) {
+                                false
+                            }
+                        }
+                    } finally {
+                        unpinUsbSlot(pinnedSlot)
                     }
                     if (ok) {
                         try { target.onChunk(idx * CHUNK_SIZE, buf) } catch (_: Exception) {}
@@ -411,10 +561,9 @@ object AdaptiveCacheProxy {
 
             var stream: RandomAccessStream? = null
             try {
-                stream = source.openRandomAccess(filePath)
+                stream = source.openRandomAccess(filePath, totalLength)
                 val tailRem = totalLength - start
                 if (tailRem in 1L..(2L * 1024 * 1024)) {
-                    // 末尾 2MB 内：缓存下来以秒回后续重复的 MKV Cues 读取
                     val fetchLen = tailRem.toInt()
                     stream.seek(start)
                     val data = ByteArray(fetchLen)
@@ -435,7 +584,6 @@ object AdaptiveCacheProxy {
                         output.flush()
                     }
                 } else {
-                    // 2MB~8MB 末尾探测：直接 64KB 流式回写，不占用额外大内存
                     stream.seek(start)
                     val buf = ByteArray(64 * 1024)
                     var rem = length
@@ -464,66 +612,187 @@ object AdaptiveCacheProxy {
 
             try {
                 while (!closed.get()) {
-                    val targetChunk = synchronized(lock) {
-                        findNextChunkToFetch()
+                    Thread.interrupted()
+
+                    val targetChunk: Long
+                    val mySeekGen: Long
+                    synchronized(lock) {
+                        mySeekGen = seekGeneration
+                        targetChunk = findNextChunkToFetchLocked()
+                        if (targetChunk >= 0) {
+                            fetchingChunkIdx = targetChunk
+                        } else {
+                            fetchingChunkIdx = -1L
+                        }
                     }
+
                     if (targetChunk < 0) {
                         synchronized(lock) {
-                            if (!closed.get()) lock.wait(150)
+                            if (!closed.get() && seekGeneration == mySeekGen) {
+                                try { lock.wait(150) } catch (_: InterruptedException) {}
+                            }
                         }
                         continue
                     }
 
                     val chunkOffset = targetChunk * CHUNK_SIZE
                     val expectedLen = minOf(CHUNK_SIZE.toLong(), totalLength - chunkOffset).toInt()
-                    if (expectedLen <= 0) break
+                    if (expectedLen <= 0) {
+                        synchronized(lock) {
+                            if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                        }
+                        break
+                    }
 
+                    val buf = ByteArray(expectedLen)
                     try {
                         if (stream == null) {
-                            stream = source.openRandomAccess(filePath)
-                            streamPos = 0L
+                            val opened = source.openRandomAccess(filePath, totalLength)
+                            synchronized(lock) {
+                                if (closed.get()) {
+                                    fetchingChunkIdx = -1L
+                                    try { opened.close() } catch (_: Exception) {}
+                                    break
+                                }
+                                stream = opened
+                                streamPos = 0L
+                                if (seekGeneration != mySeekGen) {
+                                    // 建连期间发生新 Seek：复用刚建好的连接，免重连直接跳新目标块
+                                    if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                    continue
+                                }
+                                activeFetchStream = opened
+                            }
+                        } else {
+                            synchronized(lock) {
+                                if (seekGeneration != mySeekGen) {
+                                    if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                    continue
+                                }
+                                activeFetchStream = stream
+                            }
                         }
+
+                        val curStream = stream!!
                         if (streamPos != chunkOffset) {
-                            stream.seek(chunkOffset)
+                            curStream.seek(chunkOffset)
                             streamPos = chunkOffset
                         }
 
-                        val buf = ByteArray(expectedLen)
+                        synchronized(lock) {
+                            if (seekGeneration != mySeekGen) {
+                                if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                if (activeFetchStream === curStream) activeFetchStream = null
+                                continue
+                            }
+                            activeChunkIdx = targetChunk
+                            activeChunkBuf = buf
+                            activeChunkExpected = expectedLen
+                            activeChunkFilled = 0
+                        }
+
                         var readTotal = 0
+                        var zeroReads = 0
                         while (readTotal < expectedLen && !closed.get()) {
-                            val n = stream.read(buf, readTotal, expectedLen - readTotal)
-                            if (n <= 0) break
+                            val preempted = synchronized(lock) { seekGeneration != mySeekGen }
+                            if (preempted) break
+
+                            val step = minOf(STREAM_SUB_READ, expectedLen - readTotal)
+                            val n = curStream.read(buf, readTotal, step)
+                            if (n < 0) break // 提前 EOF
+                            if (n == 0) {
+                                zeroReads++
+                                if (zeroReads >= MAX_CONSECUTIVE_ZERO_READS) {
+                                    throw IOException("远程流连续返回 0 字节")
+                                }
+                                try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                                continue
+                            }
+                            zeroReads = 0
+
                             readTotal += n
                             streamPos += n
                             recordSpeed(n)
+
+                            synchronized(lock) {
+                                if (seekGeneration == mySeekGen && activeChunkIdx == targetChunk && activeChunkBuf === buf) {
+                                    activeChunkFilled = readTotal
+                                    lock.notifyAll()
+                                }
+                            }
                         }
+
                         if (closed.get()) break
-                        if (readTotal <= 0) {
-                            throw IOException("读取提前结束")
+
+                        val wasPreempted = synchronized(lock) {
+                            if (activeFetchStream === curStream) activeFetchStream = null
+                            if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                            seekGeneration != mySeekGen
+                        }
+                        if (wasPreempted) {
+                            synchronized(lock) {
+                                if (activeChunkBuf === buf) clearActiveChunkLocked()
+                            }
+                            try { curStream.close() } catch (_: Exception) {}
+                            stream = null
+                            streamPos = -1L
+                            consecutiveErrors = 0
+                            continue
+                        }
+
+                        // 严格完整性校验：未读满 expectedLen 绝不写入完整缓存，防止假 EOF 黑屏
+                        if (readTotal != expectedLen) {
+                            synchronized(lock) {
+                                if (activeChunkBuf === buf) clearActiveChunkLocked()
+                            }
+                            throw IOException("远程块读取不完整 ($readTotal/$expectedLen)")
                         }
 
                         consecutiveErrors = 0
-                        val finalData = if (readTotal == expectedLen) buf else buf.copyOf(readTotal)
-                        storeChunk(targetChunk, finalData)
-                        feedSnifferAsync(targetChunk, finalData)
+                        if (commitCompleteChunk(targetChunk, buf, mySeekGen)) {
+                            feedSnifferAsync(targetChunk, buf)
+                        }
                     } catch (e: Exception) {
+                        Thread.interrupted()
+                        val wasPreempted = synchronized(lock) {
+                            if (activeChunkBuf === buf) clearActiveChunkLocked()
+                            if (activeFetchStream === stream) activeFetchStream = null
+                            if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                            seekGeneration != mySeekGen
+                        }
                         try { stream?.close() } catch (_: Exception) {}
                         stream = null
                         streamPos = -1L
+
+                        if (closed.get()) break
+                        if (wasPreempted) {
+                            consecutiveErrors = 0
+                            continue
+                        }
+
                         consecutiveErrors++
                         if (consecutiveErrors == 1) {
                             emitAlert("网络波动，后台正在自动重连...")
                         }
                         val backoffMs = (consecutiveErrors * 600L).coerceAtMost(3000L)
-                        try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
+                        synchronized(lock) {
+                            if (!closed.get() && seekGeneration == mySeekGen) {
+                                try { lock.wait(backoffMs) } catch (_: InterruptedException) {}
+                            }
+                        }
                     }
                 }
             } finally {
+                synchronized(lock) {
+                    fetchingChunkIdx = -1L
+                    clearActiveChunkLocked()
+                    activeFetchStream = null
+                }
                 try { stream?.close() } catch (_: Exception) {}
             }
         }
 
-        private fun findNextChunkToFetch(): Long {
+        private fun findNextChunkToFetchLocked(): Long {
             val base = readChunkCursor.coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
             val lookAheadLimit = (base + maxChunks - 4).coerceAtMost(totalChunks - 1)
             for (c in base..lookAheadLimit) {
@@ -540,69 +809,137 @@ object AdaptiveCacheProxy {
             }
         }
 
-        private fun storeChunk(chunkIdx: Long, data: ByteArray) {
-            val useDisk = (tier == 3 && usbRaf != null)
-            if (useDisk) {
-                val slot: Int = synchronized(lock) {
-                    evictIfNeededLocked()
-                    usbChunkToSlot[chunkIdx] ?: allocateUsbSlotLocked()
+        /**
+         * 仅接受完整且未过期的 Chunk 提交：
+         * - 校验 expectedSeekGen（写盘前 + 正式登记前双重核对）
+         * - USB 槽位分配与 Pin 在同一锁块原子完成
+         */
+        private fun commitCompleteChunk(chunkIdx: Long, completeData: ByteArray, expectedSeekGen: Long): Boolean {
+            val useDisk = synchronized(lock) {
+                if (closed.get() || seekGeneration != expectedSeekGen) {
+                    if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                    return false
                 }
-                synchronized(diskLock) {
-                    val raf = usbRaf ?: return
-                    raf.seek(slot.toLong() * CHUNK_SIZE)
-                    raf.write(data)
-                }
+                tier == 3 && usbRaf != null
+            }
+
+            if (!useDisk) {
                 synchronized(lock) {
-                    usbChunkToSlot[chunkIdx] = slot
-                    usbChunkLen[chunkIdx] = data.size
+                    if (closed.get() || seekGeneration != expectedSeekGen) {
+                        if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                        return false
+                    }
+                    evictRamIfNeededLocked()
+                    ramChunks[chunkIdx] = completeData
+                    if (activeChunkBuf === completeData) clearActiveChunkLocked()
                     lock.notifyAll()
-                }
-            } else {
-                synchronized(lock) {
-                    evictIfNeededLocked()
-                    ramChunks[chunkIdx] = data
-                    lock.notifyAll()
+                    return true
                 }
             }
+
+            // USB 模式：在同一把锁内原子完成代数检查、槽位分配与加 Pin
+            val slot: Int = synchronized(lock) {
+                if (closed.get() || seekGeneration != expectedSeekGen || tier != 3 || usbRaf == null) {
+                    if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                    return false
+                }
+                val allocated = usbChunkToSlot[chunkIdx] ?: allocateUsbSlotLocked()
+                if (allocated >= 0) {
+                    pinUsbSlotLocked(allocated)
+                }
+                allocated
+            }
+
+            if (slot < 0) {
+                synchronized(lock) {
+                    if (closed.get() || seekGeneration != expectedSeekGen) {
+                        if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                        return false
+                    }
+                    evictRamIfNeededLocked()
+                    ramChunks[chunkIdx] = completeData
+                    if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                    lock.notifyAll()
+                    return true
+                }
+            }
+
+            var pinned = true
+            var committed = false
+            try {
+                val wroteOk = synchronized(diskLock) {
+                    val raf = usbRaf ?: return@synchronized false
+                    try {
+                        raf.seek(slot.toLong() * CHUNK_SIZE)
+                        raf.write(completeData)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                synchronized(lock) {
+                    unpinUsbSlotLocked(slot)
+                    pinned = false
+                    val stillValid = !closed.get() && seekGeneration == expectedSeekGen && tier == 3 && usbRaf != null
+                    if (wroteOk && stillValid) {
+                        usbChunkToSlot[chunkIdx] = slot
+                        usbChunkLen[chunkIdx] = completeData.size
+                        committed = true
+                    } else if (!usbChunkToSlot.containsValue(slot)) {
+                        freeUsbSlots.addLast(slot)
+                    }
+                    if (activeChunkBuf === completeData) clearActiveChunkLocked()
+                    lock.notifyAll()
+                }
+            } finally {
+                if (pinned) {
+                    synchronized(lock) {
+                        unpinUsbSlotLocked(slot)
+                        if (!usbChunkToSlot.containsValue(slot)) {
+                            freeUsbSlots.addLast(slot)
+                        }
+                    }
+                }
+            }
+            return committed
         }
 
         private fun allocateUsbSlotLocked(): Int {
+            if (freeUsbSlots.isNotEmpty()) {
+                return freeUsbSlots.removeFirst()
+            }
             if (nextFreeSlot < usbSlotCount) {
                 return nextFreeSlot++
             }
-            val victim = pickEvictionCandidateLocked(usbChunkToSlot.keys)
-            val slot = usbChunkToSlot.remove(victim) ?: 0
+            val victim = pickEvictionCandidateLocked(usbChunkToSlot.keys, isUsb = true) ?: return -1
+            val slot = usbChunkToSlot.remove(victim) ?: return -1
             usbChunkLen.remove(victim)
             return slot
         }
 
-        private fun evictIfNeededLocked() {
+        private fun evictRamIfNeededLocked() {
             val keepBehind = 4L
-            if (tier == 3 && usbRaf != null) {
-                while (usbChunkToSlot.size >= usbSlotCount) {
-                    val victim = pickEvictionCandidateLocked(usbChunkToSlot.keys)
-                    usbChunkToSlot.remove(victim)
-                    usbChunkLen.remove(victim)
+            val iter = ramChunks.entries.iterator()
+            while (iter.hasNext() && ramChunks.size >= maxChunks) {
+                val key = iter.next().key
+                if (key < readChunkCursor - keepBehind) {
+                    iter.remove()
                 }
-            } else {
-                val iter = ramChunks.entries.iterator()
-                while (iter.hasNext() && ramChunks.size >= maxChunks) {
-                    val key = iter.next().key
-                    if (key < readChunkCursor - keepBehind) {
-                        iter.remove()
-                    }
-                }
-                while (ramChunks.size >= maxChunks && ramChunks.isNotEmpty()) {
-                    val victim = pickEvictionCandidateLocked(ramChunks.keys)
-                    ramChunks.remove(victim)
-                }
+            }
+            while (ramChunks.size >= maxChunks && ramChunks.isNotEmpty()) {
+                val victim = pickEvictionCandidateLocked(ramChunks.keys, isUsb = false) ?: break
+                ramChunks.remove(victim)
             }
         }
 
-        private fun pickEvictionCandidateLocked(keys: Set<Long>): Long {
-            var bestKey = keys.first()
+        private fun pickEvictionCandidateLocked(keys: Set<Long>, isUsb: Boolean): Long? {
+            var bestKey: Long? = null
             var bestScore = Long.MIN_VALUE
             for (k in keys) {
+                if (isUsb) {
+                    val slot = usbChunkToSlot[k]
+                    if (slot != null && (pinnedUsbSlots[slot] ?: 0) > 0) continue
+                }
                 val score = if (k < readChunkCursor) {
                     1_000_000L + (readChunkCursor - k)
                 } else {
@@ -624,59 +961,102 @@ object AdaptiveCacheProxy {
             val waitStart = System.currentTimeMillis()
             var stalledNotified = false
 
-            while (!closed.get() && activeMainGen.get() == streamGen) {
+            while (!closed.get() && currentMainGen == streamGen) {
                 var ramHit: ByteArray? = null
-                var usbSlot = -1
+                var activeBufHit: ByteArray? = null
+                var activeAvail = 0
+                var pinnedUsbSlot = -1
                 var usbLen = 0
+                var streamToAbort: RandomAccessStream? = null
 
                 synchronized(lock) {
-                    if (activeMainGen.get() != streamGen) return -1
+                    if (currentMainGen != streamGen) return -1
                     lastReadOffset = offset
                     if (chunkIdx >= 4) playbackStarted = true
-                    if (readChunkCursor != chunkIdx) {
-                        readChunkCursor = chunkIdx
-                        lock.notifyAll()
-                    }
+
+                    // 1. 优先命中已完整缓存的 RAM / USB 块
                     if (tier == 3 && usbRaf != null) {
                         val s = usbChunkToSlot[chunkIdx]
                         if (s != null) {
-                            usbSlot = s
-                            usbLen = usbChunkLen[chunkIdx] ?: 0
+                            val l = usbChunkLen[chunkIdx] ?: 0
+                            if (l > inChunkOff) {
+                                pinnedUsbSlot = s
+                                usbLen = l
+                                pinUsbSlotLocked(s)
+                            }
                         }
                     } else {
                         ramHit = ramChunks[chunkIdx]
                     }
-                }
 
-                if (ramHit != null) {
-                    val avail = (ramHit!!.size - inChunkOff).coerceAtLeast(0)
-                    if (avail == 0) return -1
-                    val toCopy = minOf(len, avail)
-                    System.arraycopy(ramHit!!, inChunkOff, dest, destOff, toCopy)
-                    return toCopy
-                }
-
-                if (usbSlot >= 0 && usbLen > 0) {
-                    val avail = (usbLen - inChunkOff).coerceAtLeast(0)
-                    if (avail == 0) return -1
-                    val toCopy = minOf(len, avail)
-                    synchronized(diskLock) {
-                        val raf = usbRaf ?: return -1
-                        raf.seek(usbSlot.toLong() * CHUNK_SIZE + inChunkOff)
-                        raf.readFully(dest, destOff, toCopy)
+                    // 2. 若未入库，检查正在下载中的活跃块（32KB 渐进直出）
+                    if (ramHit == null && pinnedUsbSlot < 0 &&
+                        activeChunkIdx == chunkIdx &&
+                        activeChunkBuf != null &&
+                        activeChunkFilled > inChunkOff
+                    ) {
+                        activeBufHit = activeChunkBuf
+                        activeAvail = activeChunkFilled - inChunkOff
                     }
+
+                    // 3. 命中则推进游标；未命中则统一经 scheduleTargetPositionLocked 调度并抢占
+                    if (ramHit != null || pinnedUsbSlot >= 0 || activeBufHit != null) {
+                        if (readChunkCursor != chunkIdx) {
+                            readChunkCursor = chunkIdx
+                            lock.notifyAll()
+                        }
+                    } else {
+                        streamToAbort = scheduleTargetPositionLocked(offset, forcePreempt = false)
+                    }
+                }
+
+                streamToAbort?.abort()
+
+                val localRam = ramHit
+                if (localRam != null) {
+                    val avail = (localRam.size - inChunkOff).coerceAtLeast(0)
+                    if (avail == 0) return -1
+                    val toCopy = minOf(len, avail)
+                    System.arraycopy(localRam, inChunkOff, dest, destOff, toCopy)
                     return toCopy
                 }
 
-                val waited = System.currentTimeMillis() - waitStart
-                if (playbackStarted && !stalledNotified && waited >= 600) {
+                if (pinnedUsbSlot >= 0 && usbLen > 0) {
+                    return try {
+                        val avail = (usbLen - inChunkOff).coerceAtLeast(0)
+                        if (avail == 0) return -1
+                        val toCopy = minOf(len, avail)
+                        synchronized(diskLock) {
+                            val raf = usbRaf ?: return -1
+                            raf.seek(pinnedUsbSlot.toLong() * CHUNK_SIZE + inChunkOff)
+                            raf.readFully(dest, destOff, toCopy)
+                        }
+                        toCopy
+                    } finally {
+                        unpinUsbSlot(pinnedUsbSlot)
+                    }
+                }
+
+                val localActive = activeBufHit
+                if (localActive != null && activeAvail > 0) {
+                    val toCopy = minOf(len, activeAvail)
+                    System.arraycopy(localActive, inChunkOff, dest, destOff, toCopy)
+                    return toCopy
+                }
+
+                val now = System.currentTimeMillis()
+                val waited = now - waitStart
+                val sinceSeek = now - lastSeekTimeMs
+                if (playbackStarted && !stalledNotified && waited >= 600 && sinceSeek >= 2500) {
                     stalledNotified = true
                     triggerStallUpgrade("代理缓冲见底")
                 }
                 if (waited > 35_000) return -1
 
                 synchronized(lock) {
-                    if (!closed.get() && activeMainGen.get() == streamGen) lock.wait(120)
+                    if (!closed.get() && currentMainGen == streamGen) {
+                        try { lock.wait(120) } catch (_: InterruptedException) {}
+                    }
                 }
             }
             return -1
@@ -735,6 +1115,7 @@ object AdaptiveCacheProxy {
         }
 
         private fun switchToUsbTierLocked(usbRoot: File): Boolean {
+            if (pinnedUsbSlots.isNotEmpty()) return false
             return try {
                 val cacheFolder = File(usbRoot, ".shellplayer_cache")
                 if (!cacheFolder.exists()) cacheFolder.mkdirs()
@@ -746,6 +1127,8 @@ object AdaptiveCacheProxy {
                 }
                 usbSlotCount = 600 // 300MB
                 nextFreeSlot = 0
+                freeUsbSlots.clear()
+                pinnedUsbSlots.clear()
                 usbChunkToSlot.clear()
                 usbChunkLen.clear()
 
@@ -788,15 +1171,21 @@ object AdaptiveCacheProxy {
 
         fun snapshotStats(): CacheStats {
             return synchronized(lock) {
-                var forwardChunks = 0L
+                var forwardBytes = 0L
                 var c = readChunkCursor
-                while (c < totalChunks && hasChunkLocked(c)) {
-                    forwardChunks++
-                    c++
+                while (c < totalChunks) {
+                    if (hasChunkLocked(c)) {
+                        forwardBytes += minOf(CHUNK_SIZE.toLong(), totalLength - c * CHUNK_SIZE)
+                        c++
+                    } else if (c == activeChunkIdx && activeChunkFilled > 0) {
+                        forwardBytes += activeChunkFilled.toLong()
+                        break
+                    } else {
+                        break
+                    }
                 }
-                val bufferedBytes = forwardChunks * CHUNK_SIZE
                 val maxBytes = maxChunks.toLong() * CHUNK_SIZE
-                val bufferedPos = (c * CHUNK_SIZE).coerceAtMost(totalLength)
+                val bufferedPos = (readChunkCursor * CHUNK_SIZE + forwardBytes).coerceAtMost(totalLength)
                 val label = when (tier) {
                     1 -> "T1 纯内存"
                     2 -> "T2 扩容内存"
@@ -805,7 +1194,7 @@ object AdaptiveCacheProxy {
                 CacheStats(
                     tier = tier,
                     tierLabel = label,
-                    bufferedBytes = bufferedBytes,
+                    bufferedBytes = forwardBytes,
                     maxBytes = maxBytes,
                     speedBytesPerSec = speedBytesPerSec,
                     bufferedPosition = bufferedPos,
@@ -817,19 +1206,32 @@ object AdaptiveCacheProxy {
 
         fun close() {
             if (!closed.compareAndSet(false, true)) return
-            activeMainGen.incrementAndGet()
-            sniffer = null
-            snifferExecutor.shutdownNow()
+            val mainSock: Socket?
             synchronized(clientLock) {
-                try { activeMainSocket?.close() } catch (_: Exception) {}
+                currentMainGen++
+                mainSock = activeMainSocket
                 activeMainSocket = null
             }
+            try { mainSock?.close() } catch (_: Exception) {}
+
+            val fetchStream: RandomAccessStream?
             synchronized(lock) {
+                seekGeneration++
+                fetchingChunkIdx = -1L
+                fetchStream = activeFetchStream
+                activeFetchStream = null
+                clearActiveChunkLocked()
                 ramChunks.clear()
                 usbChunkToSlot.clear()
                 usbChunkLen.clear()
+                freeUsbSlots.clear()
+                pinnedUsbSlots.clear()
                 lock.notifyAll()
             }
+            fetchStream?.abort()
+
+            sniffer = null
+            snifferExecutor.shutdownNow()
             synchronized(diskLock) {
                 try { usbRaf?.close() } catch (_: Exception) {}
                 usbRaf = null
