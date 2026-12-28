@@ -11,10 +11,10 @@ import jcifs.smb.NtlmPasswordAuthenticator
 import jcifs.smb.SmbAuthException
 import jcifs.smb.SmbFile
 import okhttp3.Credentials
-import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
@@ -35,17 +35,12 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.charset.Charset
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.Properties
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 interface RandomAccessStream : Closeable {
     fun length(): Long
@@ -698,7 +693,6 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
             }
         }
 
-        // 首次连接按 UTF-8 读取，发现中文乱码或中文路径切目录失败则自动切换并记住 GB18030
         var utf8Error: IOException? = null
         val ftpUtf8 = openClient("UTF-8")
         try {
@@ -945,7 +939,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 }
 
-// ==================== WebDAV 驱动（兼容 Alist / NAS / 自签名 HTTPS） ====================
+// ==================== WebDAV 驱动（OkHttp 3.12.13 + Android 4.4.2 TLS 1.2 + 自签名 HTTPS） ====================
 
 class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -982,8 +976,11 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
 
     private fun propfind(relativePath: String): List<DavItem> {
         val url = buildUrl(relativePath, true)
-        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>"""
-            .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        val xmlMediaType = MediaType.parse("application/xml; charset=utf-8")
+        val body = RequestBody.create(
+            xmlMediaType,
+            """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>"""
+        )
 
         val req = reqBuilder(url)
             .method("PROPFIND", body)
@@ -991,14 +988,15 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
             .build()
 
         val xmlText = sharedClient.newCall(req).execute().use { resp ->
-            when (resp.code) {
-                401, 403 -> throw IOException("WebDAV 认证失败 (${resp.code})：请检查账号密码")
+            val code = resp.code()
+            when (code) {
+                401, 403 -> throw IOException("WebDAV 认证失败 ($code)：请检查账号密码")
                 404 -> throw IOException("WebDAV 目录不存在 (404)")
             }
-            if (resp.code !in 200..299) {
-                throw IOException("WebDAV 请求失败 (HTTP ${resp.code})")
+            if (code !in 200..299) {
+                throw IOException("WebDAV 请求失败 (HTTP $code)")
             }
-            resp.body?.string() ?: ""
+            resp.body()?.string() ?: ""
         }
 
         val currentFullDecoded = listOf(basePathDecoded, relativePath.trim('/'))
@@ -1160,18 +1158,18 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                     .get()
                     .build()
                 val resp = sharedClient.newCall(req).execute()
-                if (!resp.isSuccessful && resp.code != 206) {
-                    val code = resp.code
+                val code = resp.code()
+                if (!resp.isSuccessful && code != 206) {
                     resp.close()
                     throw IOException("WebDAV 读取流失败 (HTTP $code)")
                 }
-                val body = resp.body ?: run {
+                val body = resp.body() ?: run {
                     resp.close()
                     throw IOException("WebDAV 响应体为空")
                 }
                 activeResp = resp
                 ins = body.byteStream()
-                if (resp.code == 200 && cursor > 0L) {
+                if (code == 200 && cursor > 0L) {
                     var rem = cursor
                     val skipBuf = ByteArray(16 * 1024)
                     while (rem > 0L) {
@@ -1208,8 +1206,8 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
     override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
         val req = reqBuilder(buildUrl(path, false)).get().build()
         sharedClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("WebDAV 下载失败 (HTTP ${resp.code})")
-            val stream = resp.body?.byteStream() ?: return ByteArray(0)
+            if (!resp.isSuccessful) throw IOException("WebDAV 下载失败 (HTTP ${resp.code()})")
+            val stream = resp.body()?.byteStream() ?: return ByteArray(0)
             val baos = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
             var total = 0
@@ -1229,19 +1227,7 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(true)
-            try {
-                val trustAll = object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
-                    override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                }
-                val sc = SSLContext.getInstance("TLS")
-                sc.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
-                builder.sslSocketFactory(sc.socketFactory, trustAll)
-                builder.hostnameVerifier { _, _ -> true }
-            } catch (_: Exception) {
-            }
-            builder.build()
+            Tls12Compat.configureOkHttp(builder, trustAllCerts = true).build()
         }
 
         fun normalizeBaseUrl(raw: String): String {
