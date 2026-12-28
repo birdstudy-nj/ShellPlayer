@@ -648,29 +648,37 @@ object AdaptiveCacheProxy {
                     try {
                         if (stream == null) {
                             val opened = source.openRandomAccess(filePath, totalLength)
-                            synchronized(lock) {
+                            val openAction = synchronized(lock) {
                                 if (closed.get()) {
                                     fetchingChunkIdx = -1L
                                     try { opened.close() } catch (_: Exception) {}
-                                    break
+                                    -1
+                                } else {
+                                    stream = opened
+                                    streamPos = 0L
+                                    if (seekGeneration != mySeekGen) {
+                                        // 建连期间发生新 Seek：复用刚建好的连接，免重连直接跳新目标块
+                                        if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                        0
+                                    } else {
+                                        activeFetchStream = opened
+                                        1
+                                    }
                                 }
-                                stream = opened
-                                streamPos = 0L
-                                if (seekGeneration != mySeekGen) {
-                                    // 建连期间发生新 Seek：复用刚建好的连接，免重连直接跳新目标块
-                                    if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
-                                    continue
-                                }
-                                activeFetchStream = opened
                             }
+                            if (openAction < 0) break
+                            if (openAction == 0) continue
                         } else {
-                            synchronized(lock) {
+                            val stillValid = synchronized(lock) {
                                 if (seekGeneration != mySeekGen) {
                                     if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
-                                    continue
+                                    false
+                                } else {
+                                    activeFetchStream = stream
+                                    true
                                 }
-                                activeFetchStream = stream
                             }
+                            if (!stillValid) continue
                         }
 
                         val curStream = stream!!
@@ -679,17 +687,20 @@ object AdaptiveCacheProxy {
                             streamPos = chunkOffset
                         }
 
-                        synchronized(lock) {
+                        val readyToRead = synchronized(lock) {
                             if (seekGeneration != mySeekGen) {
                                 if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                                 if (activeFetchStream === curStream) activeFetchStream = null
-                                continue
+                                false
+                            } else {
+                                activeChunkIdx = targetChunk
+                                activeChunkBuf = buf
+                                activeChunkExpected = expectedLen
+                                activeChunkFilled = 0
+                                true
                             }
-                            activeChunkIdx = targetChunk
-                            activeChunkBuf = buf
-                            activeChunkExpected = expectedLen
-                            activeChunkFilled = 0
                         }
+                        if (!readyToRead) continue
 
                         var readTotal = 0
                         var zeroReads = 0
