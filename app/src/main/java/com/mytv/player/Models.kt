@@ -1,12 +1,14 @@
 package com.mytv.player
 
 import android.content.Context
+import android.os.StatFs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.Collator
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 enum class SourceType(val displayName: String) {
     LOCAL("本地 / U盘"),
@@ -225,9 +227,68 @@ data class PlaybackRecord(
 
 data class AppSettings(
     val usbCachePath: String = "",
-    val tmdbApiKey: String = "",
+    val tier1MemMb: Int = 0,       // 0 表示自动采用本机推荐预设
+    val tier2MemMb: Int = 0,       // 0 表示自动采用本机推荐预设
+    val tier3UsbMb: Int = 300,     // 0 表示关闭外接 U 盘缓存
+    val tmdbApiKey: String = "",   // 保留字段以兼容旧调用，界面隐藏并固定使用内置默认 Key
     val tmdbProxyHost: String = ""
 )
+
+/**
+ * 按本机可用内存堆与外接 U 盘剩余空间，计算 3 档缓存的建设性预设值与安全提示阈值
+ */
+object CacheConfigHelper {
+    data class MemoryPreset(
+        val maxHeapMb: Int,
+        val recommendedTier1Mb: Int,
+        val recommendedTier2Mb: Int,
+        val safeMaxMemMb: Int
+    )
+
+    fun memoryPreset(): MemoryPreset {
+        val maxHeapBytes = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024 * 1024)
+        val maxHeapMb = (maxHeapBytes / (1024L * 1024L)).toInt().coerceAtLeast(32)
+        val recT1 = (maxHeapMb * 0.18).roundToInt().coerceIn(8, 24)
+        val recT2 = (maxHeapMb * 0.42).roundToInt().coerceIn(recT1 + 8, 128)
+        val safeMax = (maxHeapMb * 0.55).roundToInt().coerceAtLeast(recT2)
+        return MemoryPreset(maxHeapMb, recT1, recT2, safeMax)
+    }
+
+    fun effectiveTier1Mb(settings: AppSettings): Int {
+        val preset = memoryPreset()
+        return if (settings.tier1MemMb > 0) settings.tier1MemMb.coerceAtLeast(4) else preset.recommendedTier1Mb
+    }
+
+    fun effectiveTier2Mb(settings: AppSettings): Int {
+        val preset = memoryPreset()
+        val t1 = effectiveTier1Mb(settings)
+        val raw = if (settings.tier2MemMb > 0) settings.tier2MemMb else preset.recommendedTier2Mb
+        return raw.coerceAtLeast(t1)
+    }
+
+    fun effectiveTier3Mb(settings: AppSettings): Int {
+        return settings.tier3UsbMb.coerceAtLeast(0)
+    }
+
+    fun availableSpaceMb(dir: File): Int {
+        return try {
+            val stat = StatFs(dir.canonicalPath)
+            (stat.availableBytes / (1024L * 1024L)).toInt().coerceAtLeast(0)
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    fun recommendedTier3Mb(availMb: Int): Int {
+        if (availMb <= 0) return 300
+        return minOf(300, (availMb / 2).coerceAtLeast(64))
+    }
+
+    fun safeMaxTier3Mb(availMb: Int): Int {
+        if (availMb <= 0) return 512
+        return minOf(2048, (availMb * 60 / 100).coerceAtLeast(64))
+    }
+}
 
 data class CacheStats(
     val tier: Int,
@@ -282,8 +343,9 @@ object AppStore {
     private const val KEY_SHORTCUTS = "shortcuts_json"
     private const val KEY_RECORDS = "playback_records_json"
     private const val KEY_USB_CACHE = "usb_cache_path"
-    private const val KEY_TMDB_KEY = "tmdb_api_key"
-    private const val KEY_TMDB_PROXY = "tmdb_proxy_host"
+    private const val KEY_CACHE_T1_MB = "cache_t1_mb"
+    private const val KEY_CACHE_T2_MB = "cache_t2_mb"
+    private const val KEY_CACHE_T3_MB = "cache_t3_mb"
     private const val KEY_SUB_SCALE = "sub_scale"
     private const val KEY_SUB_MARGIN = "sub_margin"
     private const val KEY_SUB_COLOR = "sub_color"
@@ -409,22 +471,26 @@ object AppStore {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         return AppSettings(
             usbCachePath = prefs.getString(KEY_USB_CACHE, "") ?: "",
-            tmdbApiKey = prefs.getString(KEY_TMDB_KEY, "") ?: "",
-            tmdbProxyHost = prefs.getString(KEY_TMDB_PROXY, "") ?: ""
+            tier1MemMb = prefs.getInt(KEY_CACHE_T1_MB, 0),
+            tier2MemMb = prefs.getInt(KEY_CACHE_T2_MB, 0),
+            tier3UsbMb = prefs.getInt(KEY_CACHE_T3_MB, 300),
+            tmdbApiKey = "",
+            tmdbProxyHost = ""
         )
     }
 
-    fun effectiveTmdbApiKey(context: Context): String {
-        val userKey = getSettings(context).tmdbApiKey.trim()
-        return if (userKey.isNotBlank()) userKey else BuildConfig.DEFAULT_TMDB_API_KEY
-    }
+    /**
+     * 固定使用构建时内置的默认 TMDB API Key，不再暴露手动配置项
+     */
+    fun effectiveTmdbApiKey(context: Context): String = BuildConfig.DEFAULT_TMDB_API_KEY
 
     fun saveSettings(context: Context, settings: AppSettings) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_USB_CACHE, settings.usbCachePath.trim())
-            .putString(KEY_TMDB_KEY, settings.tmdbApiKey.trim())
-            .putString(KEY_TMDB_PROXY, settings.tmdbProxyHost.trim())
+            .putInt(KEY_CACHE_T1_MB, settings.tier1MemMb.coerceAtLeast(0))
+            .putInt(KEY_CACHE_T2_MB, settings.tier2MemMb.coerceAtLeast(0))
+            .putInt(KEY_CACHE_T3_MB, settings.tier3UsbMb.coerceAtLeast(0))
             .apply()
     }
 
