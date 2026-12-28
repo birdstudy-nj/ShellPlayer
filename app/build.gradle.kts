@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 4
+val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 5
 val fixedKeystore = rootProject.file("fixed-debug.keystore")
 val defaultTmdbKey = (System.getenv("DEFAULT_TMDB_API_KEY") ?: "")
     .trim()
@@ -16,10 +16,11 @@ android {
 
     defaultConfig {
         applicationId = "com.mytv.player"
-        minSdk = 21
+        minSdk = 19
         targetSdk = 34
         versionCode = buildNum
         versionName = "1.0.$buildNum"
+        multiDexEnabled = true
 
         buildConfigField("String", "DEFAULT_TMDB_API_KEY", "\"$defaultTmdbKey\"")
     }
@@ -74,8 +75,9 @@ android {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    implementation("androidx.multidex:multidex:2.0.1")
     implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
     implementation("com.google.zxing:core:3.5.3")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:3.12.13")
     implementation("commons-net:commons-net:3.11.1")
 }
