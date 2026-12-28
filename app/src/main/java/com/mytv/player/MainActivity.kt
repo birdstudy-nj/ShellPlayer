@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -79,7 +80,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "外壳播放器"
+            text = getString(R.string.app_name)
             textSize = 25f
             setTextColor(UiKit.TEXT_PRIMARY)
         })
@@ -994,6 +995,7 @@ class MainActivity : Activity() {
     }
 
     private fun showSettingsDialog() {
+        val repoUrl = "https://github.com/birdstudy-nj/ShellPlayer"
         val settings = AppStore.getSettings(this)
         val writableUsbs = StorageHelper.detectWritableUsbCacheDirs(this)
         val hasDefaultKey = BuildConfig.DEFAULT_TMDB_API_KEY.isNotBlank()
@@ -1011,7 +1013,6 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
-        // 暗黑自定义选择器（替代白底系统 Spinner）
         val usbSelectorText = TextView(this).apply {
             text = usbOptions[selectedUsbIdx].first
             textSize = 14f
@@ -1065,6 +1066,65 @@ class MainActivity : Activity() {
         container.addView(UiKit.fieldLabel(this, "TMDB 反代域名（可选）"))
         container.addView(tmdbProxyInput)
 
+        // 关于、版本号与 GitHub 开源仓库卡片
+        container.addView(UiKit.fieldLabel(this, "关于 ${getString(R.string.app_name)}"))
+        val aboutCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, UiKit.BG_CARD, 8, UiKit.BORDER_NORMAL, 1)
+            setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) }
+        }
+
+        aboutCard.addView(TextView(this).apply {
+            text = "当前版本：v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+        })
+
+        val linkView = TextView(this).apply {
+            text = repoUrl
+            textSize = 13f
+            isFocusable = true
+            isClickable = true
+            setTextColor(Color.parseColor("#64B5F6"))
+            background = UiKit.listSelectorBg(this@MainActivity)
+            setPadding(UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = UiKit.dp(this@MainActivity, 4)
+                bottomMargin = UiKit.dp(this@MainActivity, 8)
+            }
+            setOnClickListener { openExternalUrl(repoUrl, fallbackTitle = "访问 GitHub 项目主页") }
+        }
+        aboutCard.addView(linkView)
+
+        val gitBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+        }
+        gitBtnRow.addView(UiKit.tvButton(this, "访问项目主页") {
+            openExternalUrl(repoUrl, fallbackTitle = "访问 GitHub 项目主页")
+        })
+        gitBtnRow.addView(UiKit.tvButton(this, "点亮 Star 支持", normalColor = Color.parseColor("#1D3557")) {
+            showGitHubQrDialog(
+                title = "为 ShellPlayer 点亮 Star",
+                url = repoUrl,
+                hint = "手机扫码打开 GitHub 页面，点击右上角 Star 即可支持项目；也可以直接点下方按钮在电视浏览器中打开。"
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
+        })
+        aboutCard.addView(gitBtnRow)
+        container.addView(aboutCard)
+
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle("播放器设置")
             .setView(scroll.apply { addView(container) })
@@ -1073,7 +1133,7 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, UiKit.dp(this@MainActivity, 10), 0, 0)
+            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, 0)
         }
 
         btnRow.addView(UiKit.tvButton(this, "一键清理缓存") {
@@ -1102,5 +1162,68 @@ class MainActivity : Activity() {
 
         container.addView(btnRow)
         dialog.show()
+    }
+
+    private fun openExternalUrl(url: String, fallbackTitle: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "当前设备未安装浏览器，已切换为手机扫码打开", Toast.LENGTH_SHORT).show()
+            showGitHubQrDialog(
+                title = fallbackTitle,
+                url = url,
+                hint = "使用手机扫码即可在浏览器中访问并给项目点亮 Star。"
+            )
+        }
+    }
+
+    private fun showGitHubQrDialog(title: String, url: String, hint: String) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(UiKit.BG_SURFACE)
+            setPadding(UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18))
+        }
+
+        val qrSize = UiKit.dp(this, 210)
+        box.addView(ImageView(this).apply {
+            setImageBitmap(WebConfigServer.generateQrBitmap(url, qrSize))
+            setBackgroundColor(Color.WHITE)
+            setPadding(UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8))
+        })
+
+        box.addView(TextView(this).apply {
+            text = url
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#64B5F6"))
+            setPadding(0, UiKit.dp(this@MainActivity, 12), 0, UiKit.dp(this@MainActivity, 6))
+        })
+
+        box.addView(TextView(this).apply {
+            text = hint
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(UiKit.TEXT_SECONDARY)
+        })
+
+        val d = AlertDialog.Builder(this, UiKit.darkDialogTheme())
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("在电视浏览器打开") { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                } catch (_: Exception) {
+                    Toast.makeText(this, "当前电视未安装浏览器，请直接用手机扫码", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .create()
+        d.show()
     }
 }
