@@ -15,7 +15,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.mytv.player"
+        applicationId = "com.shellplayer.tv"
         minSdk = 19
         targetSdk = 34
         versionCode = buildNum
