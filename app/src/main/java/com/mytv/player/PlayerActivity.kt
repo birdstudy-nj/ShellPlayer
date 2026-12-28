@@ -32,10 +32,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
@@ -43,6 +43,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val INITIAL_BARS_TIMEOUT_MS = 6_000L
         const val MANUAL_BAR_TIMEOUT_MS = 60_000L
         const val BRIEF_HUD_TIMEOUT_MS = 4_000L
+        const val SEEK_RESUME_STAY_MS = 2_000L
+        const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val DOUBLE_BACK_INTERVAL_MS = 2_500L
     }
 
@@ -50,7 +52,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         NONE,
         INITIAL,
         UP_KEY,
-        MENU_FOLLOW
+        MENU_FOLLOW,
+        SEEK
     }
 
     private enum class PanelMode {
@@ -75,6 +78,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val label: String,
         val shortFormat: String,
         val isUnknownFallback: Boolean = false
+    )
+
+    private data class StyleRowHolder(
+        val row: LinearLayout,
+        val labelView: TextView,
+        val leftArrow: ImageView,
+        val valueView: TextView,
+        val rightArrow: ImageView
     )
 
     private class MaxHeightScrollView(
@@ -147,12 +158,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var activePanel: PanelMode = PanelMode.NONE
     private var panelSelectedIndex: Int = 0
     private val panelRows = mutableListOf<LinearLayout>()
-    private val styleValueViews = mutableListOf<TextView>()
+    private val styleRowHolders = mutableListOf<StyleRowHolder>()
     private var syncStatusTextView: TextView? = null
     private var syncAccelTextView: TextView? = null
 
-    // 顶/底栏显隐与双击返回状态
+    // 顶/底栏显隐、Seek 恢复播放感知与双击返回状态
     private var topBarSource: TopBarSource = TopBarSource.NONE
+    private var awaitingSeekResume: Boolean = false
+    private var seekCommitTimeMs: Long = 0L
+    private var seekResumeLastPos: Int = -1
     private var lastBackPressMs: Long = 0L
 
     // 播放器状态
@@ -187,6 +201,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var syncLastStepMs: Long = 0L
 
     private fun buildPreviewCues(): List<SubtitleCue> {
+        val previewAsAss = isCurrentSubtitleAss() ||
+            (activePanel == PanelMode.SUB_STYLE && panelSelectedIndex == 5 && subtitleSettings.preserveAssStyle)
         return listOf(
             SubtitleCue(
                 startMs = 0L,
@@ -194,7 +210,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 lines = listOf(
                     SubtitleLine(listOf(SubtitleSpan(I18n.t("实时字幕预览（中文大）", "Real-time Subtitle Preview"), null, 1.0f))),
                     SubtitleLine(listOf(SubtitleSpan(I18n.t("Real-time Bilingual Subtitle Preview", "Secondary Line Style Preview"), 0xFFFFE082.toInt(), 0.72f)))
-                )
+                ),
+                isAss = previewAsAss
             )
         )
     }
@@ -228,7 +245,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private val hideTopBarRunnable = Runnable {
-        if (topBarSource == TopBarSource.UP_KEY || topBarSource == TopBarSource.INITIAL) {
+        if (topBarSource == TopBarSource.UP_KEY ||
+            topBarSource == TopBarSource.INITIAL ||
+            topBarSource == TopBarSource.SEEK
+        ) {
             hideTopBarInternal()
         }
     }
@@ -276,25 +296,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         override fun run() {
             val mp = mediaPlayer
             if (isPrepared && mp != null) {
-                val pos = mp.currentPosition
-                val dur = mp.duration.coerceAtLeast(1)
+                val pos = try { mp.currentPosition } catch (_: Exception) { -1 }
+                val dur = try { mp.duration.coerceAtLeast(1) } catch (_: Exception) { 1 }
 
-                if (!isSeekPreviewing) {
-                    seekBar.progress = pos
-                    currentTimeText.text = MediaFormats.formatDuration(pos.toLong())
+                if (pos >= 0) {
+                    if (!isSeekPreviewing) {
+                        seekBar.progress = pos
+                        currentTimeText.text = MediaFormats.formatDuration(pos.toLong())
+                    }
+
+                    val stats = AdaptiveCacheProxy.currentStats()
+                    if (stats != null && stats.totalLength > 0) {
+                        val bufMs = ((stats.bufferedPosition.toDouble() / stats.totalLength) * dur).toInt()
+                        seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
+                    }
+
+                    val now = System.currentTimeMillis()
+                    if (mp.isPlaying && now - lastProgressSaveMs >= 10_000) {
+                        saveCurrentProgress(pos.toLong(), dur.toLong())
+                        lastProgressSaveMs = now
+                    }
                 }
 
-                val stats = AdaptiveCacheProxy.currentStats()
-                if (stats != null && stats.totalLength > 0) {
-                    val bufMs = ((stats.bufferedPosition.toDouble() / stats.totalLength) * dur).toInt()
-                    seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
-                }
-
-                val now = System.currentTimeMillis()
-                if (mp.isPlaying && now - lastProgressSaveMs >= 10_000) {
-                    saveCurrentProgress(pos.toLong(), dur.toLong())
-                    lastProgressSaveMs = now
-                }
+                checkSeekResumeAutoHide(mp, pos)
             }
             updateTelemetryText()
             handler.postDelayed(this, 600)
@@ -600,6 +624,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun showTopBar(source: TopBarSource, autoHideMs: Long = 0L) {
+        if (source != TopBarSource.SEEK) {
+            awaitingSeekResume = false
+        }
         topBarSource = source
         topTelemetryContainer.visibility = View.VISIBLE
         updateTelemetryText()
@@ -611,6 +638,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun hideTopBarInternal() {
         handler.removeCallbacks(hideTopBarRunnable)
+        awaitingSeekResume = false
         topBarSource = TopBarSource.NONE
         topTelemetryContainer.visibility = View.GONE
     }
@@ -644,6 +672,36 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         handler.removeCallbacks(hideHudRunnable)
         hudLayout.visibility = View.GONE
         hideTopBarInternal()
+    }
+
+    /**
+     * 快进/快退后感知真实恢复播放：确认播放进度向前推进后多停留 2 秒自动隐藏顶部状态条；
+     * 若处于暂停状态或无法读取进度，则 6 秒兜底隐藏。
+     */
+    private fun checkSeekResumeAutoHide(mp: MediaPlayer, pos: Int) {
+        if (!awaitingSeekResume || topBarSource != TopBarSource.SEEK) return
+        val playing = try { mp.isPlaying } catch (_: Exception) { false }
+        if (!playing || pos < 0) {
+            awaitingSeekResume = false
+            handler.removeCallbacks(hideTopBarRunnable)
+            handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - seekCommitTimeMs < 350L) return
+
+        if (seekResumeLastPos < 0) {
+            seekResumeLastPos = pos
+            return
+        }
+        val delta = pos - seekResumeLastPos
+        if (delta in 150..2500) {
+            awaitingSeekResume = false
+            handler.removeCallbacks(hideTopBarRunnable)
+            handler.postDelayed(hideTopBarRunnable, SEEK_RESUME_STAY_MS)
+        } else if (delta < 0 || delta > 2500) {
+            seekResumeLastPos = pos
+        }
     }
 
     // ==================== 统一右上角自适应悬浮卡片 ====================
@@ -757,7 +815,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun rebuildRightPanelContent() {
         panelContentBox.removeAllViews()
         panelRows.clear()
-        styleValueViews.clear()
+        styleRowHolders.clear()
         syncStatusTextView = null
         syncAccelTextView = null
         panelSubTitleView.visibility = View.GONE
@@ -951,6 +1009,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             I18n.t("文字颜色", "Color"),
             I18n.t("文字描边", "Outline"),
             I18n.t("文字背景", "Background"),
+            I18n.t("ASS 放大比率", "ASS Scale"),
             I18n.t("ASS 样式", "ASS Style")
         )
         labels.forEachIndexed { idx, label ->
@@ -959,9 +1018,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(
                     UiKit.dp(this@PlayerActivity, 12),
-                    UiKit.dp(this@PlayerActivity, 10),
+                    UiKit.dp(this@PlayerActivity, 9),
                     UiKit.dp(this@PlayerActivity, 12),
-                    UiKit.dp(this@PlayerActivity, 10)
+                    UiKit.dp(this@PlayerActivity, 9)
                 )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -973,39 +1032,42 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     adjustStyleRow(idx, +1)
                 }
             }
-            row.addView(TextView(this).apply {
+            val labelTv = TextView(this).apply {
                 text = label
                 textSize = 14f
                 setTextColor(UiKit.TEXT_PRIMARY)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
+            }
+            row.addView(labelTv)
 
             val valBox = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            valBox.addView(ImageView(this).apply {
+            val leftIv = ImageView(this).apply {
                 setImageDrawable(iconArrowLeftBlue)
                 layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
                     rightMargin = UiKit.dp(this@PlayerActivity, 6)
                 }
-            })
+            }
             val valTv = TextView(this).apply {
                 textSize = 14f
                 isSingleLine = true
                 setTextColor(UiKit.ACCENT_BLUE)
             }
-            valBox.addView(valTv)
-            valBox.addView(ImageView(this).apply {
+            val rightIv = ImageView(this).apply {
                 setImageDrawable(iconArrowRightBlue)
                 layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
                     leftMargin = UiKit.dp(this@PlayerActivity, 6)
                 }
-            })
+            }
+            valBox.addView(leftIv)
+            valBox.addView(valTv)
+            valBox.addView(rightIv)
             row.addView(valBox)
 
             panelRows.add(row)
-            styleValueViews.add(valTv)
+            styleRowHolders.add(StyleRowHolder(row, labelTv, leftIv, valTv, rightIv))
             panelContentBox.addView(row)
         }
         refreshStyleRowValues()
@@ -1026,20 +1088,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun isStyleRowDisabled(rowIdx: Int): Boolean {
+        val assPreserveActive = isCurrentSubtitleAss() && subtitleSettings.preserveAssStyle
+        return when (rowIdx) {
+            0, 2 -> assPreserveActive
+            5 -> !subtitleSettings.preserveAssStyle
+            else -> false
+        }
+    }
+
     private fun updateStylePanelSubtitleTip() {
         panelSubTitleView.visibility = View.VISIBLE
         if (isCurrentSubtitleAss()) {
             if (subtitleSettings.preserveAssStyle) {
                 panelSubTitleView.setTextColor(UiKit.ACCENT_ORANGE)
                 panelSubTitleView.text = I18n.t(
-                    "当前为 ASS 字幕（保留自带样式）：文字颜色等部分选项暂不生效，如需覆盖请将“ASS 样式”改为“统一覆盖”。调节后全局保存。",
-                    "ASS subtitle (Preserve mode): embedded color/size take priority. Switch \"ASS Style\" to \"Override\" to customize all options."
+                    "当前为 ASS 字幕（保留样式）：请用「ASS 放大比率」整体缩放；如需自定义字号颜色，请将「ASS 样式」改为「统一覆盖」。",
+                    "ASS subtitle (Preserve): use \"ASS Scale\" to resize. Switch \"ASS Style\" to \"Override\" to customize font size & color."
                 )
             } else {
                 panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
                 panelSubTitleView.text = I18n.t(
-                    "当前为 ASS 字幕（已统一覆盖）：所有样式选项均生效，调节后全局保存。",
-                    "ASS subtitle (Override mode): all style options apply globally."
+                    "当前为 ASS 字幕（统一覆盖）：按 SRT 方式统一渲染，文字大小与颜色均生效。",
+                    "ASS subtitle (Override): rendered like SRT; font size & color apply globally."
                 )
             }
         } else {
@@ -1238,12 +1309,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             subtitleSettings.colorLabel(),
             subtitleSettings.strokeLabel(),
             subtitleSettings.bgLabel(),
+            if (subtitleSettings.preserveAssStyle) "${subtitleSettings.assScalePercent}%" else I18n.t("未启用", "Off"),
             if (subtitleSettings.preserveAssStyle) I18n.t("保留大小颜色", "Preserve") else I18n.t("统一覆盖", "Override")
         )
-        values.forEachIndexed { i, v -> styleValueViews.getOrNull(i)?.text = v }
+        styleRowHolders.forEachIndexed { i, holder ->
+            val disabled = isStyleRowDisabled(i)
+            holder.valueView.text = values.getOrElse(i) { "" }
+            holder.row.alpha = if (disabled) 0.45f else 1.0f
+            holder.labelView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.TEXT_PRIMARY)
+            holder.valueView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.ACCENT_BLUE)
+            val arrowVis = if (disabled) View.INVISIBLE else View.VISIBLE
+            holder.leftArrow.visibility = arrowVis
+            holder.rightArrow.visibility = arrowVis
+        }
     }
 
     private fun adjustStyleRow(rowIdx: Int, delta: Int) {
+        if (isStyleRowDisabled(rowIdx)) return
         when (rowIdx) {
             0 -> applySubtitleSettings(
                 subtitleSettings.copy(scalePercent = (subtitleSettings.scalePercent + delta * 10).coerceIn(60, 200))
@@ -1263,7 +1345,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 val len = SubtitleSettings.BG_LABELS.size
                 applySubtitleSettings(subtitleSettings.copy(bgMode = (subtitleSettings.bgMode + delta + len) % len))
             }
-            5 -> applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
+            5 -> applySubtitleSettings(
+                subtitleSettings.copy(assScalePercent = (subtitleSettings.assScalePercent + delta * 10).coerceIn(60, 200))
+            )
+            6 -> applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
         }
         refreshStyleRowValues()
         if (activePanel == PanelMode.SUB_STYLE) {
@@ -1690,7 +1775,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         subtitleLoadingNote = ""
         val gen = subtitleLoadGen.incrementAndGet()
         updateSubtitleButtonLabel()
-        if (activePanel == PanelMode.SUB_STYLE) updateStylePanelSubtitleTip()
+        if (activePanel == PanelMode.SUB_STYLE) {
+            updateStylePanelSubtitleTip()
+            refreshStyleRowValues()
+        }
 
         when (option.kind) {
             SubtitleSourceKind.OFF -> {
@@ -1901,8 +1989,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             mp.setOnInfoListener { _, what, _ ->
-                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && isRemoteSource) {
-                    AdaptiveCacheProxy.reportPlayerBufferingStall()
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    if (isRemoteSource) {
+                        AdaptiveCacheProxy.reportPlayerBufferingStall()
+                    }
+                    // 若刚 Seek 完准备隐藏顶部条时又遇到缓冲，取消倒计时，等真正恢复播放再隐
+                    if (topBarSource == TopBarSource.SEEK && !isSeekPreviewing) {
+                        awaitingSeekResume = true
+                        seekCommitTimeMs = System.currentTimeMillis()
+                        seekResumeLastPos = -1
+                        handler.removeCallbacks(hideTopBarRunnable)
+                    }
                 }
                 false
             }
@@ -2216,6 +2313,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             if (panelRows.isNotEmpty()) {
                                 panelSelectedIndex = (panelSelectedIndex - 1 + panelRows.size) % panelRows.size
                                 updatePanelHighlight()
+                                renderSubtitlesNow()
                             }
                             true
                         }
@@ -2223,6 +2321,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             if (panelRows.isNotEmpty()) {
                                 panelSelectedIndex = (panelSelectedIndex + 1) % panelRows.size
                                 updatePanelHighlight()
+                                renderSubtitlesNow()
                             }
                             true
                         }
@@ -2437,8 +2536,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         )
         seekPreviewBox.visibility = View.VISIBLE
 
-        hudLayout.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHudRunnable)
+        // 快进/快退只显示顶部状态条与中间提示，不呼出底部控制栏
+        if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+            awaitingSeekResume = false
+            showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
+        }
+        if (hudLayout.visibility == View.VISIBLE) {
+            handler.removeCallbacks(hideHudRunnable)
+        }
         seekBar.progress = proposedTarget
         currentTimeText.text = MediaFormats.formatDuration(proposedTarget.toLong())
 
@@ -2456,14 +2561,35 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         if (isPrepared && mp != null) {
             seekToPos(target)
         }
-        showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+        if (hudLayout.visibility == View.VISIBLE) {
+            showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+        }
+        if (topBarSource == TopBarSource.SEEK) {
+            val playing = isPrepared && mp != null && try { mp.isPlaying } catch (_: Exception) { false }
+            handler.removeCallbacks(hideTopBarRunnable)
+            if (playing) {
+                awaitingSeekResume = true
+                seekCommitTimeMs = System.currentTimeMillis()
+                seekResumeLastPos = -1
+            } else {
+                awaitingSeekResume = false
+                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
+        }
     }
 
     private fun cancelSeekPreview() {
         handler.removeCallbacks(commitSeekFallbackRunnable)
         isSeekPreviewing = false
         seekPreviewBox.visibility = View.GONE
-        showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+        if (hudLayout.visibility == View.VISIBLE) {
+            showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+        }
+        if (topBarSource == TopBarSource.SEEK) {
+            awaitingSeekResume = false
+            handler.removeCallbacks(hideTopBarRunnable)
+            handler.postDelayed(hideTopBarRunnable, SEEK_RESUME_STAY_MS)
+        }
     }
 
     private fun togglePlayPause() {
@@ -2474,6 +2600,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             saveCurrentProgressIfPrepared()
             handler.removeCallbacks(hideHudRunnable)
             hudLayout.visibility = View.VISIBLE
+            if (topBarSource == TopBarSource.SEEK && awaitingSeekResume) {
+                awaitingSeekResume = false
+                handler.removeCallbacks(hideTopBarRunnable)
+                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
             showAlertBanner(I18n.t("已暂停", "Paused"), 3_000L)
         } else {
             mp.start()
@@ -2587,6 +2718,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         isSeekPreviewing = false
         autoNextActive = false
         topBarSource = TopBarSource.NONE
+        awaitingSeekResume = false
+        seekResumeLastPos = -1
         lastBackPressMs = 0L
         liveSniffer = null
         handler.removeCallbacksAndMessages(null)
