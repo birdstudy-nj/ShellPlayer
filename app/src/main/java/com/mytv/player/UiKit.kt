@@ -48,7 +48,7 @@ object UiKit {
     fun dialogTitleView(context: Context, title: String): View {
         val bar = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.VERTICAL
-            setBackgroundColor(BG_SURFACE)
+            setBackgroundColor(Color.TRANSPARENT)
         }
         bar.addView(TextView(context).apply {
             text = title
@@ -65,6 +65,52 @@ object UiKit {
             )
         })
         return bar
+    }
+
+    fun showDarkDialog(dialog: android.app.AlertDialog) {
+        dialog.show()
+        try {
+            val ctx = dialog.context
+            dialog.window?.setBackgroundDrawable(
+                android.graphics.drawable.InsetDrawable(
+                    roundedBg(ctx, BG_SURFACE, 10, BORDER_NORMAL, 1),
+                    dp(ctx, 16)
+                )
+            )
+            val res = ctx.resources
+            listOf("parentPanel", "topPanel", "contentPanel", "customPanel").forEach { name ->
+                val id = res.getIdentifier(name, "id", "android")
+                if (id != 0) {
+                    dialog.findViewById<View>(id)?.setBackgroundColor(Color.TRANSPARENT)
+                }
+            }
+            listOf("titleDivider", "titleDividerTop", "titleDividerNoCustom", "spacer").forEach { name ->
+                val id = res.getIdentifier(name, "id", "android")
+                if (id != 0) {
+                    dialog.findViewById<View>(id)?.visibility = View.GONE
+                }
+            }
+            val bpId = res.getIdentifier("buttonPanel", "id", "android")
+            if (bpId != 0) {
+                val bp = dialog.findViewById<View>(bpId)
+                if (bp != null) {
+                    val hasBtn = listOf(
+                        android.content.DialogInterface.BUTTON_POSITIVE,
+                        android.content.DialogInterface.BUTTON_NEGATIVE,
+                        android.content.DialogInterface.BUTTON_NEUTRAL
+                    ).any { which ->
+                        val b = dialog.getButton(which)
+                        b != null && b.visibility == View.VISIBLE
+                    }
+                    if (!hasBtn) {
+                        bp.visibility = View.GONE
+                    } else {
+                        bp.setBackgroundColor(BG_SURFACE)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
     
     fun roundedBg(
