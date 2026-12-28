@@ -1076,7 +1076,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     client = null
                     streamPos = -1L
                 }
-                val action = {
+                val action: () -> Unit = {
                     try { s?.close() } catch (_: Exception) {}
                     try { c?.disconnect() } catch (_: Exception) {}
                 }
@@ -1461,7 +1461,7 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                     streamPos = -1L
                 }
                 try { c?.cancel() } catch (_: Exception) {}
-                val closeAction = {
+                val closeAction: () -> Unit = {
                     try { s?.close() } catch (_: Exception) {}
                     try { r?.close() } catch (_: Exception) {}
                 }
