@@ -3,6 +3,7 @@ package com.mytv.player
 import android.app.Activity
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaFormat
@@ -21,6 +22,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -43,6 +45,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         AUDIO,
         RATIO,
         EPISODE
+    }
+
+    private enum class RowIcon {
+        NONE,
+        CHECK,
+        PLAY,
+        CROSS
     }
 
     private data class AudioTrackOption(
@@ -107,12 +116,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var panelContentBox: LinearLayout
     private lateinit var panelFooterView: TextView
 
+    // 自绘矢量图标（零字库依赖，避免 TV 缺字显示方框）
+    private lateinit var iconArrowLeftBlue: Drawable
+    private lateinit var iconArrowRightBlue: Drawable
+    private lateinit var iconArrowLeftWhite: Drawable
+    private lateinit var iconArrowRightWhite: Drawable
+    private lateinit var iconCheck: Drawable
+    private lateinit var iconPlay: Drawable
+    private lateinit var iconCross: Drawable
+
     private var activePanel: PanelMode = PanelMode.NONE
     private var panelSelectedIndex: Int = 0
     private val panelRows = mutableListOf<LinearLayout>()
     private val styleValueViews = mutableListOf<TextView>()
     private var syncStatusTextView: TextView? = null
-    private var syncStepTextView: TextView? = null
+    private var syncAccelTextView: TextView? = null
 
     // 播放器状态
     private var mediaPlayer: MediaPlayer? = null
@@ -286,6 +304,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         } else {
             playlistIndex = intent.getIntExtra("playlist_index", 0).coerceIn(0, playlist.lastIndex)
         }
+
+        iconArrowLeftBlue = UiKit.createArrowLeftIcon(this, 12, UiKit.ACCENT_BLUE)
+        iconArrowRightBlue = UiKit.createArrowRightIcon(this, 12, UiKit.ACCENT_BLUE)
+        iconArrowLeftWhite = UiKit.createArrowLeftIcon(this, 12, UiKit.TEXT_PRIMARY)
+        iconArrowRightWhite = UiKit.createArrowRightIcon(this, 12, UiKit.TEXT_PRIMARY)
+        iconCheck = UiKit.createCheckIcon(this, 14)
+        iconPlay = UiKit.createPlayIcon(this, 13)
+        iconCross = UiKit.createCrossIcon(this, 13)
 
         setupUi()
         surfaceView.holder.addCallback(this)
@@ -572,10 +598,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         val screenW = resources.displayMetrics.widthPixels
         val targetWidth = when (mode) {
-            PanelMode.SUB_SYNC, PanelMode.RATIO ->
-                (screenW * 0.27f).toInt().coerceIn(UiKit.dp(this, 270), UiKit.dp(this, 380))
+            PanelMode.RATIO ->
+                (screenW * 0.25f).toInt().coerceIn(UiKit.dp(this, 250), UiKit.dp(this, 350))
+            PanelMode.SUB_SYNC ->
+                (screenW * 0.31f).toInt().coerceIn(UiKit.dp(this, 320), UiKit.dp(this, 430))
             PanelMode.SUB_STYLE ->
-                (screenW * 0.32f).toInt().coerceIn(UiKit.dp(this, 310), UiKit.dp(this, 440))
+                (screenW * 0.33f).toInt().coerceIn(UiKit.dp(this, 320), UiKit.dp(this, 450))
             else ->
                 (screenW * 0.36f).toInt().coerceIn(UiKit.dp(this, 340), UiKit.dp(this, 500))
         }
@@ -604,7 +632,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelRows.clear()
         styleValueViews.clear()
         syncStatusTextView = null
-        syncStepTextView = null
+        syncAccelTextView = null
         panelSubTitleView.visibility = View.GONE
 
         when (activePanel) {
@@ -628,10 +656,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelSelectedIndex = subtitleOptions.indexOfFirst { it.id == activeSubtitleOption.id }.coerceAtLeast(0)
 
         subtitleOptions.forEachIndexed { idx, opt ->
-            val mark = if (opt.id == activeSubtitleOption.id) "✓ " else "   "
+            val isActive = opt.id == activeSubtitleOption.id
             val row = createSimplePanelRow(
-                label = mark + opt.label,
-                isActive = opt.id == activeSubtitleOption.id,
+                label = opt.label,
+                icon = if (isActive) RowIcon.CHECK else RowIcon.NONE,
+                isActive = isActive,
                 singleLineMiddle = true
             ) {
                 panelSelectedIndex = idx
@@ -653,58 +682,133 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             gravity = Gravity.CENTER_HORIZONTAL
             background = UiKit.roundedBg(this@PlayerActivity, UiKit.BG_CARD, 8, UiKit.ACCENT_BLUE, 1)
             setPadding(
+                UiKit.dp(this@PlayerActivity, 12),
                 UiKit.dp(this@PlayerActivity, 14),
-                UiKit.dp(this@PlayerActivity, 14),
-                UiKit.dp(this@PlayerActivity, 14),
+                UiKit.dp(this@PlayerActivity, 12),
                 UiKit.dp(this@PlayerActivity, 14)
             )
         }
 
         val statusTv = TextView(this).apply {
             text = formatSyncLabel(subtitleDelayMs)
-            textSize = 20f
+            textSize = 21f
             setTextColor(UiKit.ACCENT_BLUE)
             gravity = Gravity.CENTER
+            isSingleLine = true
         }
         syncStatusTextView = statusTv
         box.addView(statusTv)
 
-        val stepTv = TextView(this).apply {
-            text = "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
-            textSize = 12f
-            setTextColor(UiKit.TEXT_PRIMARY)
+        // 自绘矢量箭头的单行方向说明（绝不缺字、绝不折行）
+        val arrowPx = UiKit.dp(this, 11)
+        val hintRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, UiKit.dp(this@PlayerActivity, 10))
+            setPadding(0, UiKit.dp(this@PlayerActivity, 8), 0, UiKit.dp(this@PlayerActivity, 6))
         }
-        syncStepTextView = stepTv
-        box.addView(stepTv)
+        hintRow.addView(ImageView(this).apply {
+            setImageDrawable(iconArrowLeftWhite)
+            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                rightMargin = UiKit.dp(this@PlayerActivity, 4)
+            }
+        })
+        hintRow.addView(TextView(this).apply {
+            text = "左键提前(字慢了)"
+            textSize = 12f
+            isSingleLine = true
+            setTextColor(UiKit.TEXT_PRIMARY)
+        })
+        hintRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@PlayerActivity, 12), 1)
+        })
+        hintRow.addView(TextView(this).apply {
+            text = "右键推迟(字快了)"
+            textSize = 12f
+            isSingleLine = true
+            setTextColor(UiKit.TEXT_PRIMARY)
+        })
+        hintRow.addView(ImageView(this).apply {
+            setImageDrawable(iconArrowRightWhite)
+            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                leftMargin = UiKit.dp(this@PlayerActivity, 4)
+            }
+        })
+        box.addView(hintRow)
 
+        val accelTv = TextView(this).apply {
+            textSize = 11f
+            setTextColor(UiKit.ACCENT_GREEN)
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            setPadding(0, 0, 0, UiKit.dp(this@PlayerActivity, 6))
+            visibility = View.GONE
+        }
+        syncAccelTextView = accelTv
+        box.addView(accelTv)
+
+        // 单行等高三按钮（带自绘矢量箭头，兼容鼠标点击与视觉指示）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-        }
-        fun miniBtn(txt: String, action: () -> Unit): Button = Button(this).apply {
-            text = txt
-            textSize = 12f
-            isAllCaps = false
-            isFocusable = false
-            setTextColor(UiKit.TEXT_PRIMARY)
-            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#26354D"), 6, UiKit.BORDER_NORMAL, 1)
-            setPadding(UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 6), UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 6))
-            minHeight = 0
-            minimumHeight = 0
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                leftMargin = UiKit.dp(this@PlayerActivity, 4)
-                rightMargin = UiKit.dp(this@PlayerActivity, 4)
-            }
-            setOnClickListener { action() }
+            ).apply { topMargin = UiKit.dp(this@PlayerActivity, 4) }
         }
-        btnRow.addView(miniBtn("◀ 提前0.1s") { stepSyncBy(-100L) })
-        btnRow.addView(miniBtn("归零") { resetSyncOffset() })
-        btnRow.addView(miniBtn("推迟0.1s ▶") { stepSyncBy(+100L) })
+
+        fun syncPill(
+            txt: String,
+            leftIcon: Drawable? = null,
+            rightIcon: Drawable? = null,
+            weight: Float = 1f,
+            action: () -> Unit
+        ): LinearLayout {
+            val pillArrowPx = UiKit.dp(this, 10)
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isFocusable = false
+                isClickable = true
+                background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#26354D"), 6, UiKit.BORDER_NORMAL, 1)
+                setPadding(
+                    UiKit.dp(this@PlayerActivity, 6),
+                    UiKit.dp(this@PlayerActivity, 8),
+                    UiKit.dp(this@PlayerActivity, 6),
+                    UiKit.dp(this@PlayerActivity, 8)
+                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
+                    leftMargin = UiKit.dp(this@PlayerActivity, 3)
+                    rightMargin = UiKit.dp(this@PlayerActivity, 3)
+                }
+                if (leftIcon != null) {
+                    addView(ImageView(this@PlayerActivity).apply {
+                        setImageDrawable(leftIcon)
+                        layoutParams = LinearLayout.LayoutParams(pillArrowPx, pillArrowPx).apply {
+                            rightMargin = UiKit.dp(this@PlayerActivity, 4)
+                        }
+                    })
+                }
+                addView(TextView(this@PlayerActivity).apply {
+                    text = txt
+                    textSize = 12f
+                    isSingleLine = true
+                    setTextColor(UiKit.TEXT_PRIMARY)
+                })
+                if (rightIcon != null) {
+                    addView(ImageView(this@PlayerActivity).apply {
+                        setImageDrawable(rightIcon)
+                        layoutParams = LinearLayout.LayoutParams(pillArrowPx, pillArrowPx).apply {
+                            leftMargin = UiKit.dp(this@PlayerActivity, 4)
+                        }
+                    })
+                }
+                setOnClickListener { action() }
+            }
+        }
+
+        btnRow.addView(syncPill("提前0.1s", leftIcon = iconArrowLeftWhite, weight = 1.15f) { stepSyncBy(-100L) })
+        btnRow.addView(syncPill("归零", weight = 0.7f) { resetSyncOffset() })
+        btnRow.addView(syncPill("推迟0.1s", rightIcon = iconArrowRightWhite, weight = 1.15f) { stepSyncBy(+100L) })
         box.addView(btnRow)
 
         panelContentBox.addView(box)
@@ -715,6 +819,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelTitleView.text = "字幕样式"
         updateStylePanelSubtitleTip()
 
+        val arrowPx = UiKit.dp(this, 10)
         val labels = listOf("文字大小", "垂直位置", "文字颜色", "文字描边", "文字背景", "ASS 样式")
         labels.forEachIndexed { idx, label ->
             val row = LinearLayout(this).apply {
@@ -742,12 +847,31 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 setTextColor(UiKit.TEXT_PRIMARY)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+
+            val valBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            valBox.addView(ImageView(this).apply {
+                setImageDrawable(iconArrowLeftBlue)
+                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                    rightMargin = UiKit.dp(this@PlayerActivity, 6)
+                }
+            })
             val valTv = TextView(this).apply {
                 textSize = 14f
+                isSingleLine = true
                 setTextColor(UiKit.ACCENT_BLUE)
-                gravity = Gravity.END
             }
-            row.addView(valTv)
+            valBox.addView(valTv)
+            valBox.addView(ImageView(this).apply {
+                setImageDrawable(iconArrowRightBlue)
+                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                    leftMargin = UiKit.dp(this@PlayerActivity, 6)
+                }
+            })
+            row.addView(valBox)
+
             panelRows.add(row)
             styleValueViews.add(valTv)
             panelContentBox.addView(row)
@@ -804,12 +928,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         audioTracks.forEachIndexed { idx, opt ->
             val isSel = opt.mediaPlayerIndex >= 0 && opt.mediaPlayerIndex == selectedAudioMpIndex
-            val mark = when {
-                opt.mediaPlayerIndex < 0 -> "× "
-                isSel -> "✓ "
-                else -> "   "
+            val icon = when {
+                opt.mediaPlayerIndex < 0 -> RowIcon.CROSS
+                isSel -> RowIcon.CHECK
+                else -> RowIcon.NONE
             }
-            val row = createSimplePanelRow(mark + opt.label, isActive = isSel, isDisabled = opt.mediaPlayerIndex < 0) {
+            val row = createSimplePanelRow(
+                label = opt.label,
+                icon = icon,
+                isActive = isSel,
+                isDisabled = opt.mediaPlayerIndex < 0
+            ) {
                 panelSelectedIndex = idx
                 commitAudioSelection(opt)
             }
@@ -832,8 +961,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         all.forEachIndexed { idx, mode ->
             val isSel = mode == aspectMode
-            val mark = if (isSel) "✓ " else "   "
-            val row = createSimplePanelRow(mark + mode.label, isActive = isSel) {
+            val row = createSimplePanelRow(
+                label = mode.label,
+                icon = if (isSel) RowIcon.CHECK else RowIcon.NONE,
+                isActive = isSel
+            ) {
                 panelSelectedIndex = idx
                 applyRatioSelection(mode, closeAfter = true)
             }
@@ -849,8 +981,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         playlist.forEachIndexed { idx, item ->
             val isCur = idx == playlistIndex
-            val prefix = if (isCur) "▶ " else "${idx + 1}. "
-            val row = createSimplePanelRow(prefix + item.name, isActive = isCur, singleLineMiddle = true) {
+            val row = createSimplePanelRow(
+                label = "${idx + 1}. ${item.name}",
+                icon = if (isCur) RowIcon.PLAY else RowIcon.NONE,
+                isActive = isCur,
+                singleLineMiddle = true
+            ) {
                 panelSelectedIndex = idx
                 closeRightPanel()
                 if (idx != playlistIndex) switchToEpisode(idx)
@@ -863,11 +999,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun createSimplePanelRow(
         label: String,
+        icon: RowIcon = RowIcon.NONE,
         isActive: Boolean = false,
         isDisabled: Boolean = false,
         singleLineMiddle: Boolean = false,
         onClick: () -> Unit
     ): LinearLayout {
+        val iconPx = UiKit.dp(this, 14)
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -881,6 +1019,32 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = UiKit.dp(this@PlayerActivity, 6) }
+
+            val iv = ImageView(this@PlayerActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                    rightMargin = UiKit.dp(this@PlayerActivity, 8)
+                }
+                when (icon) {
+                    RowIcon.CHECK -> {
+                        setImageDrawable(iconCheck)
+                        visibility = View.VISIBLE
+                    }
+                    RowIcon.PLAY -> {
+                        setImageDrawable(iconPlay)
+                        visibility = View.VISIBLE
+                    }
+                    RowIcon.CROSS -> {
+                        setImageDrawable(iconCross)
+                        visibility = View.VISIBLE
+                    }
+                    RowIcon.NONE -> {
+                        setImageDrawable(iconCheck)
+                        visibility = View.INVISIBLE
+                    }
+                }
+            }
+            addView(iv)
+
             addView(TextView(this@PlayerActivity).apply {
                 text = label
                 textSize = 14f
@@ -892,10 +1056,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setTextColor(
                     when {
                         isDisabled -> UiKit.TEXT_MUTED
@@ -934,12 +1095,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun refreshStyleRowValues() {
         val values = listOf(
-            "◀ ${subtitleSettings.scalePercent}% ▶",
-            "◀ 距底 ${subtitleSettings.bottomMarginPercent}% ▶",
-            "◀ ${subtitleSettings.colorLabel()} ▶",
-            "◀ ${subtitleSettings.strokeLabel()} ▶",
-            "◀ ${subtitleSettings.bgLabel()} ▶",
-            if (subtitleSettings.preserveAssStyle) "◀ 保留大小颜色 ▶" else "◀ 统一覆盖 ▶"
+            "${subtitleSettings.scalePercent}%",
+            "距底 ${subtitleSettings.bottomMarginPercent}%",
+            subtitleSettings.colorLabel(),
+            subtitleSettings.strokeLabel(),
+            subtitleSettings.bgLabel(),
+            if (subtitleSettings.preserveAssStyle) "保留大小颜色" else "统一覆盖"
         )
         values.forEachIndexed { i, v -> styleValueViews.getOrNull(i)?.text = v }
     }
@@ -989,10 +1150,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             else -> 100L
         }
         stepSyncBy(direction * stepMs)
-        syncStepTextView?.text = if (stepMs > 100L) {
-            "加速微调中：当前步进 ${String.format(Locale.US, "%.1fs", stepMs / 1000.0)}"
-        } else {
-            "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
+        syncAccelTextView?.apply {
+            if (stepMs > 100L) {
+                text = "加速微调中：当前步进 ${String.format(Locale.US, "%.1fs", stepMs / 1000.0)}"
+                visibility = View.VISIBLE
+            } else {
+                visibility = View.GONE
+            }
         }
     }
 
@@ -1007,7 +1171,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun resetSyncOffset() {
         subtitleDelayMs = 0L
         syncStatusTextView?.text = formatSyncLabel(0L)
-        syncStepTextView?.text = "已归零（正常 0.0s）"
+        syncAccelTextView?.apply {
+            text = "已归零（正常 0.0s）"
+            visibility = View.VISIBLE
+        }
         updateSyncButtonLabel()
         renderSubtitlesNow()
         updateTelemetryText()
@@ -1040,11 +1207,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         } else {
             val all = AspectMode.values()
             panelRows.forEachIndexed { idx, row ->
-                val tv = row.getChildAt(0) as? TextView ?: return@forEachIndexed
-                val m = all[idx]
-                val isSel = m == aspectMode
-                tv.text = (if (isSel) "✓ " else "   ") + m.label
-                tv.setTextColor(if (isSel) Color.parseColor("#80D8FF") else UiKit.TEXT_PRIMARY)
+                val iv = row.getChildAt(0) as? ImageView
+                val tv = row.getChildAt(1) as? TextView
+                val isSel = all[idx] == aspectMode
+                iv?.visibility = if (isSel) View.VISIBLE else View.INVISIBLE
+                tv?.setTextColor(if (isSel) Color.parseColor("#80D8FF") else UiKit.TEXT_PRIMARY)
             }
         }
     }
@@ -1155,7 +1322,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val curPath = filePath
         val curName = fileName
 
-        // 1. 后台扫描同目录外挂字幕（兼容本地/SMB/FTP/WebDAV）
+        // 1. 后台扫描同目录外挂字幕
         Thread {
             try {
                 val src = MediaSourceFactory.create(shortcut)
@@ -1171,7 +1338,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }.start()
 
-        // 2. 后台解析 MKV/MP4 文件头（音轨 + 内嵌字幕轨 + 网络流旁路窃听挂载）
+        // 2. 后台解析 MKV/MP4 文件头
         Thread {
             try {
                 val src = MediaSourceFactory.create(shortcut)
@@ -1605,25 +1772,43 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * 兼容 Android 4.4.2 (API 19)：仅在 API 21+ 调用 getSelectedTrack()，API 19-20 遍历 trackInfo 取消系统字幕
+     */
     private fun disableSystemSubtitles(player: MediaPlayer) {
-        try {
-            val subIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
-            if (subIdx >= 0) player.deselectTrack(subIdx)
-        } catch (_: Exception) {
-        }
-        try {
-            val txtIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT)
-            if (txtIdx >= 0) player.deselectTrack(txtIdx)
-        } catch (_: Exception) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                val subIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
+                if (subIdx >= 0) player.deselectTrack(subIdx)
+            } catch (_: Throwable) {
+            }
+            try {
+                val txtIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT)
+                if (txtIdx >= 0) player.deselectTrack(txtIdx)
+            } catch (_: Throwable) {
+            }
+        } else {
+            try {
+                val tracks = player.trackInfo
+                for (i in tracks.indices) {
+                    val tt = tracks[i].trackType
+                    if (tt == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE ||
+                        tt == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
+                    ) {
+                        try { player.deselectTrack(i) } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    // ==================== 音轨识别 ====================
+    // ==================== 音轨识别（兼容 Android 4.4.2） ====================
 
     private fun refreshAudioTracks() {
         val mp = mediaPlayer ?: return
         audioTracks.clear()
-        val tracks = try { mp.trackInfo } catch (_: Exception) { emptyArray() }
+        val tracks = try { mp.trackInfo } catch (_: Throwable) { emptyArray() }
 
         val parsedAudios = headerInfo.audioTracks
         val audioMpCandidates = mutableListOf<Pair<Int, Boolean>>()
@@ -1632,7 +1817,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         for (i in tracks.indices) {
             val t = tracks[i]
-            val mime = try { t.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Exception) { "" }
+            val mime = try { t.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Throwable) { "" }
             val typeTag = when (t.trackType) {
                 MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO -> "VID"
                 MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO -> "AUD"
@@ -1663,7 +1848,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         rawTrackSummary = "内核上报(${tracks.size}): ${diagParts.joinToString(" ")} | 文件头音轨: ${parsedAudios.size}条"
 
         val validIndices = audioMpCandidates.map { it.first }
-        val sysSelected = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) } catch (_: Exception) { -1 }
+        val sysSelected = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) } catch (_: Throwable) { -1 }
+        } else -1
+
         if (sysSelected >= 0 && sysSelected in validIndices) {
             selectedAudioMpIndex = sysSelected
         } else if (selectedAudioMpIndex !in validIndices) {
@@ -1687,7 +1875,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     .ifBlank { baseLabel }
             } else {
                 val sysLang = if (mpIdx >= 0) {
-                    try { tracks[mpIdx].language } catch (_: Exception) { "" }
+                    try { tracks[mpIdx].language } catch (_: Throwable) { "" }
                 } else ""
                 val friendly = MediaHeaderParser.friendlyLanguage(sysLang)
                 baseLabel = if (friendly.isNotBlank()) "音轨 ${ordinal + 1} · $friendly" else "音轨 ${ordinal + 1}"
@@ -1949,7 +2137,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
         ) {
             syncHoldStartMs = 0L
-            syncStepTextView?.text = "◀ 左键提前(字慢了)    右键推迟(字快了) ▶"
+            syncAccelTextView?.visibility = View.GONE
             return true
         }
         if (activePanel == PanelMode.NONE && !capsuleMode && isSeekPreviewing && (
