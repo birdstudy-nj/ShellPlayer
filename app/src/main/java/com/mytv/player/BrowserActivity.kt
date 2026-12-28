@@ -61,6 +61,7 @@ class BrowserActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        I18n.init(this)
         val id = intent.getStringExtra("shortcut_id")
         val jsonStr = intent.getStringExtra("shortcut_json")
 
@@ -137,14 +138,14 @@ class BrowserActivity : Activity() {
         leftTitle.addView(pathText)
         topBar.addView(leftTitle)
 
-        val pinBtn = UiKit.tvButton(this, "保存并钉到首页", normalColor = Color.parseColor("#1D3557")) {
+        val pinBtn = UiKit.tvButton(this, I18n.t("保存并钉到首页", "Pin to Home"), normalColor = Color.parseColor("#1D3557")) {
             pinCurrentFolderToHome()
         }
         topBar.addView(pinBtn)
         root.addView(topBar)
 
         statusText = TextView(this).apply {
-            text = "正在加载目录..."
+            text = I18n.t("正在加载目录...", "Loading folder...")
             textSize = 13f
             setTextColor(UiKit.ACCENT_ORANGE)
             setPadding(0, 0, 0, UiKit.dp(this@BrowserActivity, 8))
@@ -191,7 +192,6 @@ class BrowserActivity : Activity() {
             )
         }
 
-        // 按需 TMDB 影片信息区（仅在成功匹配电影后展示，查不到保持隐藏）
         tmdbCardBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = UiKit.roundedBg(this@BrowserActivity, Color.parseColor("#131822"), 8, UiKit.BORDER_NORMAL, 1)
@@ -242,7 +242,7 @@ class BrowserActivity : Activity() {
         tmdbMetaCol.addView(tmdbTitleView)
         tmdbMetaCol.addView(tmdbScoreView)
         tmdbMetaCol.addView(TextView(this).apply {
-            text = "数据来源：TMDB"
+            text = I18n.t("数据来源：TMDB", "Source: TMDB")
             textSize = 10f
             setTextColor(UiKit.TEXT_MUTED)
         })
@@ -261,13 +261,13 @@ class BrowserActivity : Activity() {
         rightPane.addView(tmdbCardBox)
 
         detailTitle = TextView(this).apply {
-            text = "文件详情"
+            text = I18n.t("文件详情", "File Details")
             textSize = 16f
             setTextColor(UiKit.TEXT_PRIMARY)
             setPadding(0, 0, 0, UiKit.dp(this@BrowserActivity, 8))
         }
         detailMeta = TextView(this).apply {
-            text = "遥控器上下键浏览，确定键进入文件夹或直接播放。"
+            text = I18n.t("遥控器上下键浏览，确定键进入文件夹或直接播放。", "Use Up/Down to browse, OK to open folder or play.")
             textSize = 13f
             setLineSpacing(UiKit.dp(this@BrowserActivity, 4).toFloat(), 1f)
             setTextColor(UiKit.TEXT_SECONDARY)
@@ -285,7 +285,7 @@ class BrowserActivity : Activity() {
         currentPath = path
         pathText.text = formatBreadcrumb(path)
         statusText.setTextColor(UiKit.ACCENT_ORANGE)
-        statusText.text = "正在读取目录..."
+        statusText.text = I18n.t("正在读取目录...", "Reading folder...")
         progressMap = AppStore.getProgressMap(this)
         cancelPendingTmdb()
         tmdbCardBox.visibility = View.GONE
@@ -309,13 +309,16 @@ class BrowserActivity : Activity() {
                     currentVideos.addAll(files)
 
                     statusText.setTextColor(UiKit.TEXT_SECONDARY)
-                    statusText.text = "共 ${dirs.size} 个文件夹，${files.size} 个视频"
+                    statusText.text = I18n.t(
+                        "共 ${dirs.size} 个文件夹，${files.size} 个视频",
+                        "${dirs.size} folders, ${files.size} videos"
+                    )
                     bindList()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     statusText.setTextColor(Color.parseColor("#EF9A9A"))
-                    statusText.text = "读取失败：${e.message}"
+                    statusText.text = I18n.t("读取失败：${e.message}", "Failed to load: ${e.message}")
                 }
             }
         }.start()
@@ -365,7 +368,7 @@ class BrowserActivity : Activity() {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(if (entry == null || entry.isDirectory) UiKit.TEXT_PRIMARY else Color.parseColor("#E3F2FD"))
-                    text = entry?.name ?: "返回上一级"
+                    text = entry?.name ?: I18n.t("返回上一级", "Up One Level")
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 row.addView(nameTv)
@@ -458,19 +461,25 @@ class BrowserActivity : Activity() {
         tmdbPosterView.setImageDrawable(null)
 
         if (entry == null) {
-            detailTitle.text = "返回上一级"
-            detailMeta.text = "按确定键或遥控器返回键回到上级目录。"
+            detailTitle.text = I18n.t("返回上一级", "Up One Level")
+            detailMeta.text = I18n.t("按确定键或遥控器返回键回到上级目录。", "Press OK or Back to return to parent folder.")
             return
         }
         detailTitle.text = entry.name
         val sb = StringBuilder()
-        sb.append("类型：").append(if (entry.isDirectory) "文件夹" else MediaFormats.extOf(entry.name).uppercase()).append("\n")
+        val typeText = if (entry.isDirectory) I18n.t("文件夹", "Folder") else MediaFormats.extOf(entry.name).uppercase()
+        sb.append(I18n.t("类型：", "Type: ")).append(typeText).append("\n")
         if (!entry.isDirectory) {
-            sb.append("大小：").append(MediaFormats.formatSize(entry.size)).append("\n")
-            sb.append("外挂字幕：").append(if (entry.hasSubtitle) "同目录检测到外挂字幕" else "无").append("\n")
+            sb.append(I18n.t("大小：", "Size: ")).append(MediaFormats.formatSize(entry.size)).append("\n")
+            sb.append(I18n.t("外挂字幕：", "External Sub: "))
+                .append(
+                    if (entry.hasSubtitle) I18n.t("同目录检测到外挂字幕", "Found in folder")
+                    else I18n.t("无", "None")
+                )
+                .append("\n")
             val rec = progressMap[AppStore.videoKeyOf(shortcut, entry.path)]
             if (rec != null && rec.positionMs > 3000L && rec.durationMs > 0L) {
-                sb.append("上次观看到：")
+                sb.append(I18n.t("上次观看到：", "Last watched: "))
                     .append(MediaFormats.formatDuration(rec.positionMs))
                     .append(" / ")
                     .append(MediaFormats.formatDuration(rec.durationMs))
@@ -478,13 +487,12 @@ class BrowserActivity : Activity() {
             }
         }
         if (entry.lastModified > 0) {
-            sb.append("修改时间：").append(dateFmt.format(Date(entry.lastModified))).append("\n")
+            sb.append(I18n.t("修改时间：", "Modified: ")).append(dateFmt.format(Date(entry.lastModified))).append("\n")
         }
-        sb.append("来源：").append(shortcut.type.displayName).append("\n")
-        sb.append("路径：").append(entry.path)
+        sb.append(I18n.t("来源：", "Source: ")).append(shortcut.type.displayName).append("\n")
+        sb.append(I18n.t("路径：", "Path: ")).append(entry.path)
         detailMeta.text = sb.toString()
 
-        // 按需防抖查询 TMDB：针对视频文件，以及命名带年份的电影文件夹（快速连按遥控器时不发请求）
         val shouldLookup = !entry.isDirectory ||
             (folderYearRegex.containsMatchIn(entry.name) && !MovieNameCleaner.isLikelySeries(entry.name))
         if (shouldLookup && AppStore.effectiveTmdbApiKey(this).isNotBlank()) {
@@ -543,10 +551,14 @@ class BrowserActivity : Activity() {
 
         val scoreParts = mutableListOf<String>()
         if (info.year.isNotBlank()) scoreParts.add(info.year)
-        if (info.rating > 0.0) scoreParts.add(String.format(Locale.US, "评分 %.1f", info.rating))
-        tmdbScoreView.text = scoreParts.joinToString("  ·  ").ifBlank { "电影" }
+        if (info.rating > 0.0) {
+            scoreParts.add(
+                String.format(Locale.US, I18n.t("评分 %.1f", "Rating %.1f"), info.rating)
+            )
+        }
+        tmdbScoreView.text = scoreParts.joinToString("  ·  ").ifBlank { I18n.t("电影", "Movie") }
 
-        tmdbOverviewView.text = info.overview.ifBlank { "暂无中文简介。" }
+        tmdbOverviewView.text = info.overview.ifBlank { I18n.t("暂无中文简介。", "No overview available.") }
         tmdbCardBox.visibility = View.VISIBLE
     }
 
@@ -568,7 +580,11 @@ class BrowserActivity : Activity() {
             path = currentPath
         )
         AppStore.addOrUpdateShortcut(this, newShortcut)
-        Toast.makeText(this, "已保存并将「$pinnedName」钉到首页！", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            I18n.t("已保存并将「$pinnedName」钉到首页！", "Pinned \"$pinnedName\" to Home!"),
+            Toast.LENGTH_SHORT
+        ).show()
         finish()
     }
 
