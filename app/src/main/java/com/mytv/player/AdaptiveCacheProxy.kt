@@ -1,6 +1,7 @@
 package com.mytv.player
 
 import android.content.Context
+import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -14,6 +15,7 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object AdaptiveCacheProxy {
 
@@ -97,6 +99,7 @@ object AdaptiveCacheProxy {
     fun currentStats(): CacheStats? = activeSession?.snapshotStats()
 
     private fun handleClient(socket: Socket) {
+        var attachedSession: StreamSession? = null
         try {
             socket.soTimeout = 30_000
             val input = socket.getInputStream()
@@ -157,8 +160,18 @@ object AdaptiveCacheProxy {
 
             val contentLen = (rangeEnd - rangeStart + 1).coerceAtLeast(0L)
             val mime = MediaFormats.mimeType(session.fileName)
+
+            // 关键修复：Android 5.0+ MediaHTTPConnection 在 200 OK 时走 32 位 getContentLength()，
+            // 对 >2GB 视频会溢出返回 -1，导致无法用 MKV Cues 跳转、拖动 1 小时变成从头线性硬扫。
+            // 强制返回 206 + Content-Range 可触发系统 64 位 Long.parseLong 精确解析大文件长度。
+            val forcePartialForLargeFile =
+                !isRangeRequest &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP &&
+                total > Int.MAX_VALUE.toLong()
+            val usePartial = isRangeRequest || forcePartialForLargeFile
+
             val respHeader = StringBuilder()
-            if (isRangeRequest) {
+            if (usePartial) {
                 respHeader.append("HTTP/1.1 206 Partial Content\r\n")
                 respHeader.append("Content-Range: bytes $rangeStart-$rangeEnd/$total\r\n")
             } else {
@@ -173,17 +186,22 @@ object AdaptiveCacheProxy {
 
             if (method == "HEAD") return
 
+            // 末尾索引探测（MKV Cues / MP4 moov）：独立通道直读，不打断主预读游标
             if (session.isTailProbe(rangeStart, contentLen)) {
                 session.serveTailDirectly(rangeStart, contentLen, output)
                 return
             }
 
+            // 新主连接抢占：立即断开残留旧连接，并立刻将预读游标切到目标 Seek 位置
+            attachedSession = session
+            val myGen = session.activateMainClient(socket, rangeStart)
+
             val buf = ByteArray(64 * 1024)
             var pos = rangeStart
             var remaining = contentLen
-            while (remaining > 0 && !session.isClosed()) {
+            while (remaining > 0 && !session.isClosed() && session.isCurrentMainClient(myGen)) {
                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val n = session.readAt(pos, buf, 0, toRead)
+                val n = session.readAt(myGen, pos, buf, 0, toRead)
                 if (n <= 0) break
                 output.write(buf, 0, n)
                 pos += n
@@ -192,6 +210,7 @@ object AdaptiveCacheProxy {
             output.flush()
         } catch (_: Exception) {
         } finally {
+            attachedSession?.clearMainClient(socket)
             try { socket.close() } catch (_: Exception) {}
         }
     }
@@ -228,7 +247,10 @@ object AdaptiveCacheProxy {
     ) {
         private val lock = Object()
         private val diskLock = Any()
+        private val clientLock = Any()
         private val closed = AtomicBoolean(false)
+        private val activeMainGen = AtomicLong(0L)
+        private var activeMainSocket: Socket? = null
 
         private val totalChunks: Long = (totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE
 
@@ -271,6 +293,35 @@ object AdaptiveCacheProxy {
         }
 
         fun isClosed(): Boolean = closed.get()
+
+        fun isCurrentMainClient(gen: Long): Boolean = activeMainGen.get() == gen
+
+        fun activateMainClient(socket: Socket, rangeStart: Long): Long {
+            val gen = activeMainGen.incrementAndGet()
+            val prev: Socket?
+            synchronized(clientLock) {
+                prev = activeMainSocket
+                activeMainSocket = socket
+            }
+            if (prev != null && prev !== socket) {
+                try { prev.close() } catch (_: Exception) {}
+            }
+            val startChunk = (rangeStart / CHUNK_SIZE).coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
+            synchronized(lock) {
+                readChunkCursor = startChunk
+                lastReadOffset = rangeStart
+                lock.notifyAll()
+            }
+            return gen
+        }
+
+        fun clearMainClient(socket: Socket) {
+            synchronized(clientLock) {
+                if (activeMainSocket === socket) {
+                    activeMainSocket = null
+                }
+            }
+        }
 
         fun setSniffer(newSniffer: MkvLiveSubtitleSniffer?, replayCached: Boolean) {
             sniffer = newSniffer
@@ -340,9 +391,9 @@ object AdaptiveCacheProxy {
 
         fun isTailProbe(start: Long, length: Long): Boolean {
             if (totalLength < 16L * 1024 * 1024) return false
-            val nearEnd = start >= totalLength - 4L * 1024 * 1024
+            val nearEnd = start >= totalLength - 8L * 1024 * 1024
             val farAhead = start > lastReadOffset + 12L * 1024 * 1024
-            return nearEnd && farAhead && length <= 4L * 1024 * 1024
+            return nearEnd && farAhead && length <= 8L * 1024 * 1024
         }
 
         fun serveTailDirectly(start: Long, length: Long, output: OutputStream) {
@@ -358,29 +409,43 @@ object AdaptiveCacheProxy {
                 }
             }
 
-            val fetchStart = maxOf(0L, totalLength - 2L * 1024 * 1024).coerceAtMost(start)
-            val fetchLen = (totalLength - fetchStart).coerceAtMost(4L * 1024 * 1024).toInt()
             var stream: RandomAccessStream? = null
             try {
                 stream = source.openRandomAccess(filePath)
-                stream.seek(fetchStart)
-                val data = ByteArray(fetchLen)
-                var got = 0
-                while (got < fetchLen && !closed.get()) {
-                    val n = stream.read(data, got, fetchLen - got)
-                    if (n <= 0) break
-                    got += n
-                }
-                val trimmed = if (got == fetchLen) data else data.copyOf(got)
-                synchronized(tailLock) {
-                    tailCacheStart = fetchStart
-                    tailCacheBytes = trimmed
-                }
-                val off = (start - fetchStart).toInt().coerceAtLeast(0)
-                val avail = (trimmed.size - off).coerceAtLeast(0)
-                val toWrite = minOf(length.toInt(), avail)
-                if (toWrite > 0) {
-                    output.write(trimmed, off, toWrite)
+                val tailRem = totalLength - start
+                if (tailRem in 1L..(2L * 1024 * 1024)) {
+                    // 末尾 2MB 内：缓存下来以秒回后续重复的 MKV Cues 读取
+                    val fetchLen = tailRem.toInt()
+                    stream.seek(start)
+                    val data = ByteArray(fetchLen)
+                    var got = 0
+                    while (got < fetchLen && !closed.get()) {
+                        val n = stream.read(data, got, fetchLen - got)
+                        if (n <= 0) break
+                        got += n
+                    }
+                    val trimmed = if (got == fetchLen) data else data.copyOf(got)
+                    synchronized(tailLock) {
+                        tailCacheStart = start
+                        tailCacheBytes = trimmed
+                    }
+                    val toWrite = minOf(length.toInt(), trimmed.size)
+                    if (toWrite > 0) {
+                        output.write(trimmed, 0, toWrite)
+                        output.flush()
+                    }
+                } else {
+                    // 2MB~8MB 末尾探测：直接 64KB 流式回写，不占用额外大内存
+                    stream.seek(start)
+                    val buf = ByteArray(64 * 1024)
+                    var rem = length
+                    while (rem > 0L && !closed.get()) {
+                        val toRead = minOf(buf.size.toLong(), rem).toInt()
+                        val n = stream.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        rem -= n
+                    }
                     output.flush()
                 }
             } finally {
@@ -551,23 +616,23 @@ object AdaptiveCacheProxy {
             return bestKey
         }
 
-        fun readAt(offset: Long, dest: ByteArray, destOff: Int, len: Int): Int {
+        fun readAt(streamGen: Long, offset: Long, dest: ByteArray, destOff: Int, len: Int): Int {
             if (offset >= totalLength) return -1
             val chunkIdx = offset / CHUNK_SIZE
             val inChunkOff = (offset % CHUNK_SIZE).toInt()
 
-            lastReadOffset = offset
-            if (chunkIdx >= 4) playbackStarted = true
-
             val waitStart = System.currentTimeMillis()
             var stalledNotified = false
 
-            while (!closed.get()) {
+            while (!closed.get() && activeMainGen.get() == streamGen) {
                 var ramHit: ByteArray? = null
                 var usbSlot = -1
                 var usbLen = 0
 
                 synchronized(lock) {
+                    if (activeMainGen.get() != streamGen) return -1
+                    lastReadOffset = offset
+                    if (chunkIdx >= 4) playbackStarted = true
                     if (readChunkCursor != chunkIdx) {
                         readChunkCursor = chunkIdx
                         lock.notifyAll()
@@ -611,7 +676,7 @@ object AdaptiveCacheProxy {
                 if (waited > 35_000) return -1
 
                 synchronized(lock) {
-                    if (!closed.get()) lock.wait(120)
+                    if (!closed.get() && activeMainGen.get() == streamGen) lock.wait(120)
                 }
             }
             return -1
@@ -627,7 +692,6 @@ object AdaptiveCacheProxy {
                     val maxHeap = rt.maxMemory()
                     val used = rt.totalMemory() - rt.freeMemory()
                     val avail = (maxHeap - used).coerceAtLeast(0L)
-                    // 严格按当前剩余空闲堆的 35% 扩容，总内存占用不超过最大堆的 50% 与 128MB，防 1GB 老设备 OOM
                     val currentBytes = maxChunks.toLong() * CHUNK_SIZE
                     val hardCap = (maxHeap * 50 / 100).coerceAtMost(128L * 1024 * 1024)
                     val targetBytes = (currentBytes + avail * 35 / 100).coerceAtMost(hardCap)
@@ -641,7 +705,6 @@ object AdaptiveCacheProxy {
                         emitAlert("检测到网络卡顿，纯内存缓存已安全扩容至 ${mb}MB")
                         lock.notifyAll()
                     } else {
-                        // 小内存老设备堆空间有限，若插有外接 U 盘直接切第 3 档
                         val usbDir = resolveWritableUsbDir()
                         if (usbDir != null && switchToUsbTierLocked(usbDir)) {
                             emitAlert("设备内存较小，已自动启用外接 U 盘 300MB 缓存")
@@ -754,8 +817,13 @@ object AdaptiveCacheProxy {
 
         fun close() {
             if (!closed.compareAndSet(false, true)) return
+            activeMainGen.incrementAndGet()
             sniffer = null
             snifferExecutor.shutdownNow()
+            synchronized(clientLock) {
+                try { activeMainSocket?.close() } catch (_: Exception) {}
+                activeMainSocket = null
+            }
             synchronized(lock) {
                 ramChunks.clear()
                 usbChunkToSlot.clear()
