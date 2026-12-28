@@ -8,7 +8,6 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class TmdbMovieInfo(
@@ -51,7 +50,6 @@ data class TmdbMovieInfo(
 object MovieNameCleaner {
     data class QueryCandidate(val title: String, val year: String?)
 
-    // 明显属于剧集/番剧的文件名，不做电影刮削
     private val TV_SERIES_REGEX = Regex("""(?i)(?:^|[\s._\-\[\(])(S\d{1,2}E\d{1,3}|EP?\d{2,3}|第\d{1,3}[集话期])""")
     private val YEAR_REGEX = Regex("""(?:^|[^0-9])(19\d{2}|20[0-3]\d)(?:[^0-9]|$)""")
     private val BRACKET_REGEX = Regex("""(\[[^\]]*\]|【[^】]*】|\([^\)]*\)|（[^）]*）)""")
@@ -69,7 +67,6 @@ object MovieNameCleaner {
         val result = linkedSetOf<QueryCandidate>()
         collectFromRaw(base, result)
 
-        // 若文件名过于笼统（如 00001.m2ts），退而解析上级文件夹名
         if (result.isEmpty() && parentFolderName.isNotBlank() && !isLikelySeries(parentFolderName)) {
             collectFromRaw(parentFolderName, result)
         }
@@ -91,7 +88,6 @@ object MovieNameCleaner {
 
         if (cleaned.length < 2 || cleaned.all { it.isDigit() }) return
 
-        // 处理常见中英连写片名（如：海云台 Tidal Wave / 雷霆特攻队Thunderbolts / 长空之王 Born to Fly）
         val mixed = CJK_PREFIX_REGEX.find(cleaned)
         if (mixed != null) {
             val cn = mixed.groupValues[1].trim(' ', '-', '·', ':')
@@ -110,17 +106,14 @@ object MovieNameCleaner {
 object TmdbClient {
 
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        val builder = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
-            .build()
+        Tls12Compat.configureOkHttp(builder, trustAllCerts = false).build()
     }
 
     private const val NEGATIVE_CACHE_TTL_MS = 24L * 3600 * 1000
 
-    /**
-     * 按需查询电影信息（优先读 50MB 限额本地缓存，绝不阻塞视频浏览与播放）
-     */
     fun lookupMovie(
         context: Context,
         fileName: String,
@@ -182,7 +175,7 @@ object TmdbClient {
                 val req = Request.Builder().url(u).get().build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val bytes = resp.body?.bytes()
+                        val bytes = resp.body()?.bytes()
                         if (bytes != null && bytes.size > 256) {
                             file.writeBytes(bytes)
                             TempCacheManager.enforceLimit(context)
@@ -213,7 +206,7 @@ object TmdbClient {
             val req = Request.Builder().url(url).get().build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val body = resp.body?.string() ?: return null
+                val body = resp.body()?.string() ?: return null
                 val results = JSONObject(body).optJSONArray("results") ?: return null
                 if (results.length() == 0) return null
 
