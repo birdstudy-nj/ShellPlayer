@@ -596,12 +596,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun hasAnyBarVisible(): Boolean {
         return capsuleMode ||
             hudLayout.visibility == View.VISIBLE ||
-            topTelemetryBar.visibility == View.VISIBLE
+            topTelemetryContainer.visibility == View.VISIBLE
     }
 
     private fun showTopBar(source: TopBarSource, autoHideMs: Long = 0L) {
         topBarSource = source
-        topTelemetryBar.visibility = View.VISIBLE
+        topTelemetryContainer.visibility = View.VISIBLE
         updateTelemetryText()
         handler.removeCallbacks(hideTopBarRunnable)
         if (autoHideMs > 0L) {
@@ -612,7 +612,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun hideTopBarInternal() {
         handler.removeCallbacks(hideTopBarRunnable)
         topBarSource = TopBarSource.NONE
-        topTelemetryBar.visibility = View.GONE
+        topTelemetryContainer.visibility = View.GONE
     }
 
     private fun showInitialBars() {
@@ -2333,7 +2333,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                if (topTelemetryBar.visibility == View.VISIBLE) {
+                if (topTelemetryContainer.visibility == View.VISIBLE) {
                     hideTopBarInternal()
                 } else {
                     showTopBar(TopBarSource.UP_KEY, MANUAL_BAR_TIMEOUT_MS)
