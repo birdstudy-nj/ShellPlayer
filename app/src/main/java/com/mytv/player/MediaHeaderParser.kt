@@ -21,7 +21,7 @@ data class ParsedAudioTrack(
         } else if (langLabel.isNotBlank()) {
             parts.add(langLabel)
         } else {
-            parts.add("音轨 $orderOneBased")
+            parts.add(I18n.t("音轨 $orderOneBased", "Audio $orderOneBased"))
         }
 
         val fmt = buildString {
@@ -60,10 +60,10 @@ data class ParsedSubtitleTrack(
         } else if (langLabel.isNotBlank()) {
             parts.add(langLabel)
         } else {
-            parts.add("内嵌字幕 $orderOneBased")
+           parts.add(I18n.t("内嵌字幕 $orderOneBased", "Embedded $orderOneBased"))
         }
         if (codec.isNotBlank()) parts.add(codec)
-        if (isGraphic) parts.add("图形字幕")
+        if (isGraphic) parts.add(I18n.t("图形字幕", "Graphic"))
         return parts.joinToString(" · ")
     }
 }
@@ -829,17 +829,17 @@ object MediaHeaderParser {
     fun friendlyLanguage(code: String): String {
         val low = code.lowercase(Locale.ROOT).substringBefore("-")
         return when (low) {
-            "chi", "zho", "zh", "cmn" -> "中文"
-            "yue" -> "粤语"
-            "eng", "en" -> "英语"
-            "jpn", "ja" -> "日语"
-            "kor", "ko" -> "韩语"
-            "fre", "fra", "fr" -> "法语"
-            "ger", "deu", "de" -> "德语"
-            "spa", "es" -> "西语"
-            "rus", "ru" -> "俄语"
-            "ita", "it" -> "意语"
-            "tha", "th" -> "泰语"
+            "chi", "zho", "zh", "cmn" -> I18n.t("中文", "Chinese")
+            "yue" -> I18n.t("粤语", "Cantonese")
+            "eng", "en" -> I18n.t("英语", "English")
+            "jpn", "ja" -> I18n.t("日语", "Japanese")
+            "kor", "ko" -> I18n.t("韩语", "Korean")
+            "fre", "fra", "fr" -> I18n.t("法语", "French")
+            "ger", "deu", "de" -> I18n.t("德语", "German")
+            "spa", "es" -> I18n.t("西语", "Spanish")
+            "rus", "ru" -> I18n.t("俄语", "Russian")
+            "ita", "it" -> I18n.t("意语", "Italian")
+            "tha", "th" -> I18n.t("泰语", "Thai")
             "und", "" -> ""
             else -> code.uppercase(Locale.ROOT)
         }
@@ -851,7 +851,7 @@ object MediaHeaderParser {
             2 -> "2.0"
             6 -> "5.1"
             8 -> "7.1"
-            in 3..16 -> "${channels}声道"
+            in 3..16 -> I18n.t("${channels}声道", "${channels}ch")
             else -> ""
         }
     }
