@@ -6,11 +6,13 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -294,7 +296,7 @@ class MainActivity : Activity() {
     private fun showRecentMenu(rec: PlaybackRecord) {
         val items = arrayOf("立即续播", "删除此条记录", "清空全部最近观看")
         AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle(rec.fileName)
+            .setCustomTitle(UiKit.dialogTitleView(this, rec.fileName))
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> resumeRecentRecord(rec)
@@ -442,7 +444,7 @@ class MainActivity : Activity() {
             options.add(2, "编辑服务器配置")
         }
         AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle(item.name)
+            .setCustomTitle(UiKit.dialogTitleView(this, item.name))
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
                     "打开目录" -> openShortcut(item)
@@ -482,7 +484,7 @@ class MainActivity : Activity() {
             addView(input)
         }
         AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle("重命名")
+            .setCustomTitle(UiKit.dialogTitleView(this, "重命名"))
             .setView(box)
             .setPositiveButton("确定") { _, _ ->
                 val newName = input.text.toString().trim()
@@ -524,7 +526,7 @@ class MainActivity : Activity() {
         container.addView(listView)
 
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle(title)
+            .setCustomTitle(UiKit.dialogTitleView(this, title))
             .setView(container)
             .create()
 
@@ -559,7 +561,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 统一网络源连接弹窗：暗黑分段按钮直接切换 SMB / FTP / WebDAV（彻底移除系统白底 Spinner）
+     * 统一网络源连接弹窗：暗黑居中顶栏 + 分段按钮切换 SMB / FTP / WebDAV
      */
     private fun showAddRemoteDialog(editing: ShortcutItem? = null) {
         val remoteTypes = listOf(SourceType.SMB, SourceType.FTP, SourceType.WEBDAV)
@@ -570,7 +572,7 @@ class MainActivity : Activity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG_SURFACE)
-            setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
+            setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
         val protoRow = LinearLayout(this).apply {
@@ -740,8 +742,9 @@ class MainActivity : Activity() {
         container.addView(passInput)
         container.addView(statusView)
 
+        val dialogTitle = if (editing == null) "连接网络服务器" else "编辑 ${editing.type.displayName} 配置"
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle(if (editing == null) "连接网络服务器" else "编辑 ${editing.type.displayName} 配置")
+            .setCustomTitle(UiKit.dialogTitleView(this, dialogTitle))
             .setView(scroll.apply { addView(container) })
             .create()
 
@@ -845,7 +848,7 @@ class MainActivity : Activity() {
         container.addView(listView)
 
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle("添加本地 / U 盘文件夹")
+            .setCustomTitle(UiKit.dialogTitleView(this, "添加本地 / U 盘文件夹"))
             .setView(container)
             .create()
 
@@ -983,7 +986,7 @@ class MainActivity : Activity() {
         })
 
         qrDialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle("手机扫码配置")
+            .setCustomTitle(UiKit.dialogTitleView(this, "手机扫码配置"))
             .setView(box)
             .setPositiveButton("完成并关闭") { d, _ -> d.dismiss() }
             .setOnDismissListener {
@@ -997,26 +1000,182 @@ class MainActivity : Activity() {
     private fun showSettingsDialog() {
         val repoUrl = "https://github.com/birdstudy-nj/ShellPlayer"
         val settings = AppStore.getSettings(this)
+        val memPreset = CacheConfigHelper.memoryPreset()
         val writableUsbs = StorageHelper.detectWritableUsbCacheDirs(this)
-        val hasDefaultKey = BuildConfig.DEFAULT_TMDB_API_KEY.isNotBlank()
+        val hasUsb = writableUsbs.isNotEmpty()
 
-        val usbOptions = mutableListOf("自动探测外接 U 盘（无 U 盘仅用纯内存，不写内置闪存）" to "")
-        writableUsbs.forEach { dir ->
-            usbOptions.add("指定外接盘：${dir.absolutePath}" to dir.absolutePath)
+        val usbOptions = mutableListOf<Pair<String, String>>()
+        if (hasUsb) {
+            usbOptions.add("自动选择外接 U 盘（不写内置闪存）" to "")
+            writableUsbs.forEach { dir ->
+                val availMb = CacheConfigHelper.availableSpaceMb(dir)
+                usbOptions.add("外接盘：${dir.name}（可用 ${availMb}MB）" to dir.absolutePath)
+            }
+        } else {
+            usbOptions.add("未检测到可写外接 U 盘（仅用纯内存，不写内置闪存）" to "")
         }
         var selectedUsbIdx = usbOptions.indexOfFirst { it.second == settings.usbCachePath }.coerceAtLeast(0)
+
+        fun currentUsbAvailMb(): Int {
+            if (!hasUsb) return 0
+            val chosenPath = usbOptions.getOrNull(selectedUsbIdx)?.second.orEmpty()
+            val dir = if (chosenPath.isNotBlank()) File(chosenPath) else writableUsbs.first()
+            return CacheConfigHelper.availableSpaceMb(dir)
+        }
+
+        val initT1 = CacheConfigHelper.effectiveTier1Mb(settings)
+        val initT2 = CacheConfigHelper.effectiveTier2Mb(settings)
+        val initT3 = CacheConfigHelper.effectiveTier3Mb(settings)
 
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG_SURFACE)
-            setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
+            setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
+        container.addView(TextView(this).apply {
+            text = "自适应三档缓冲配置（本机可用堆约 ${memPreset.maxHeapMb}MB · 推荐 T1 ${memPreset.recommendedTier1Mb}MB / T2 ${memPreset.recommendedTier2Mb}MB）"
+            textSize = 13f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 8))
+        })
+
+        // 三栏自定义输入框：T1 纯内存 / T2 扩容内存 / T3 外接 U 盘
+        val tiersRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun createTierColumn(
+            title: String,
+            subHint: String,
+            initialText: String,
+            hintText: String,
+            enabled: Boolean,
+            leftGapDp: Int
+        ): Pair<LinearLayout, android.widget.EditText> {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (leftGapDp > 0) leftMargin = UiKit.dp(this@MainActivity, leftGapDp)
+                }
+            }
+            col.addView(TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTextColor(if (enabled) UiKit.TEXT_PRIMARY else UiKit.TEXT_MUTED)
+            })
+            col.addView(TextView(this).apply {
+                text = subHint
+                textSize = 11f
+                setTextColor(UiKit.TEXT_MUTED)
+                setPadding(0, UiKit.dp(this@MainActivity, 2), 0, UiKit.dp(this@MainActivity, 5))
+            })
+            val edit = UiKit.darkEditText(this, hintText, initialText).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(4))
+                isEnabled = enabled
+                isFocusable = enabled
+                isFocusableInTouchMode = enabled
+                alpha = if (enabled) 1.0f else 0.45f
+            }
+            col.addView(edit)
+            return col to edit
+        }
+
+        val (colT1, t1Input) = createTierColumn(
+            title = "第 1 档 · 纯内存 (MB)",
+            subHint = "推荐 ${memPreset.recommendedTier1Mb}MB",
+            initialText = initT1.toString(),
+            hintText = "${memPreset.recommendedTier1Mb}",
+            enabled = true,
+            leftGapDp = 0
+        )
+        val (colT2, t2Input) = createTierColumn(
+            title = "第 2 档 · 扩容内存 (MB)",
+            subHint = "推荐 ${memPreset.recommendedTier2Mb}MB",
+            initialText = initT2.toString(),
+            hintText = "${memPreset.recommendedTier2Mb}",
+            enabled = true,
+            leftGapDp = 10
+        )
+        val initUsbAvail = currentUsbAvailMb()
+        val recT3 = CacheConfigHelper.recommendedTier3Mb(initUsbAvail)
+        val (colT3, t3Input) = createTierColumn(
+            title = "第 3 档 · U盘缓存 (MB)",
+            subHint = if (hasUsb) "推荐 ${recT3}MB（填0关闭）" else "未检测到U盘（不可填）",
+            initialText = if (hasUsb) initT3.toString() else "",
+            hintText = if (hasUsb) "$recT3" else "未插盘",
+            enabled = hasUsb,
+            leftGapDp = 10
+        )
+
+        tiersRow.addView(colT1)
+        tiersRow.addView(colT2)
+        tiersRow.addView(colT3)
+        container.addView(tiersRow)
+
+        // 实时超限橘红色提醒
+        val warnView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.ACCENT_WARN)
+            setPadding(0, UiKit.dp(this@MainActivity, 7), 0, UiKit.dp(this@MainActivity, 2))
+            visibility = View.GONE
+        }
+        container.addView(warnView)
+
+        fun refreshCacheWarnings() {
+            val warns = mutableListOf<String>()
+            val v1 = t1Input.text.toString().trim().toIntOrNull()
+            val v2 = t2Input.text.toString().trim().toIntOrNull()
+            val v3 = if (hasUsb) t3Input.text.toString().trim().toIntOrNull() else null
+
+            if (v1 != null && v1 > memPreset.recommendedTier1Mb) {
+                warns.add("T1 超过本机推荐值（${memPreset.recommendedTier1Mb}MB）")
+            }
+            if (v2 != null && v2 > memPreset.recommendedTier2Mb) {
+                val severe = if (v2 > memPreset.safeMaxMemMb) "，可能引发内存溢出闪退" else ""
+                warns.add("T2 超过本机推荐值（${memPreset.recommendedTier2Mb}MB$severe）")
+            }
+            if (v1 != null && v2 != null && v2 < v1) {
+                warns.add("T2 小于 T1，保存时将自动对齐为 T1")
+            }
+            if (hasUsb && v3 != null && v3 > 0) {
+                val avail = currentUsbAvailMb()
+                val safeT3 = CacheConfigHelper.safeMaxTier3Mb(avail)
+                if (v3 > safeT3) {
+                    warns.add("T3 超过 U 盘建议上限（${safeT3}MB / 可用 ${avail}MB）")
+                }
+            }
+
+            if (warns.isEmpty()) {
+                warnView.visibility = View.GONE
+            } else {
+                warnView.text = "提示：${warns.joinToString("；")}。"
+                warnView.visibility = View.VISIBLE
+            }
+        }
+
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { refreshCacheWarnings() }
+        }
+        t1Input.addTextChangedListener(watcher)
+        t2Input.addTextChangedListener(watcher)
+        if (hasUsb) t3Input.addTextChangedListener(watcher)
+        refreshCacheWarnings()
+
+        // 第 3 档外接 U 盘路径选择条
+        container.addView(UiKit.fieldLabel(this, "外接 U 盘缓存路径（仅允许通过校验的真实 U 盘）"))
         val usbSelectorText = TextView(this).apply {
             text = usbOptions[selectedUsbIdx].first
             textSize = 14f
-            setTextColor(UiKit.TEXT_PRIMARY)
+            setTextColor(if (hasUsb) UiKit.TEXT_PRIMARY else UiKit.TEXT_MUTED)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1025,51 +1184,39 @@ class MainActivity : Activity() {
         val usbSelectorRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            isFocusable = true
-            isClickable = true
+            isFocusable = hasUsb
+            isClickable = hasUsb
+            alpha = if (hasUsb) 1.0f else 0.55f
             background = UiKit.focusableCardBg(this@MainActivity, 6)
-            setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 11), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 11))
+            setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 10))
             addView(usbSelectorText)
-            addView(ImageView(this@MainActivity).apply {
-                setImageDrawable(UiKit.createArrowDownIcon(this@MainActivity, 12, UiKit.TEXT_SECONDARY))
-                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                    leftMargin = UiKit.dp(this@MainActivity, 10)
-                }
-            })
-            setOnClickListener {
-                showDarkOptionPicker(
-                    title = "选择第 3 档外接 U 盘缓存路径",
-                    options = usbOptions.map { it.first },
-                    selectedIdx = selectedUsbIdx
-                ) { picked ->
-                    selectedUsbIdx = picked
-                    usbSelectorText.text = usbOptions[picked].first
+            if (hasUsb) {
+                addView(ImageView(this@MainActivity).apply {
+                    setImageDrawable(UiKit.createArrowDownIcon(this@MainActivity, 12, UiKit.TEXT_SECONDARY))
+                    layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                        leftMargin = UiKit.dp(this@MainActivity, 10)
+                    }
+                })
+                setOnClickListener {
+                    showDarkOptionPicker(
+                        title = "选择外接 U 盘缓存盘",
+                        options = usbOptions.map { it.first },
+                        selectedIdx = selectedUsbIdx
+                    ) { picked ->
+                        selectedUsbIdx = picked
+                        usbSelectorText.text = usbOptions[picked].first
+                        refreshCacheWarnings()
+                    }
                 }
             }
         }
-
-        val tmdbHint = if (hasDefaultKey) "已内置默认 Key（留空即用默认，填入则覆盖）" else "输入你自己的 TMDB API Key"
-        val tmdbKeyInput = UiKit.darkEditText(this, tmdbHint, settings.tmdbApiKey)
-        val tmdbProxyInput = UiKit.darkEditText(this, "自定义反代域名（可选，如 https://api.tmdb.org）", settings.tmdbProxyHost)
-
-        container.addView(UiKit.fieldLabel(this, "第 3 档 300MB 抗 VPN 缓存盘（仅允许外接 U 盘）"))
         container.addView(usbSelectorRow)
-        container.addView(TextView(this).apply {
-            text = "缓存策略：默认纯内存 → 首次卡顿安全扩容内存 → 持续卡顿才启用外接 U 盘 300MB 缓存（退出即删）。当前检测到 ${writableUsbs.size} 个可写外接盘。"
-            textSize = 12f
-            setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 14))
-        })
 
-        container.addView(UiKit.fieldLabel(this, "TMDB API Key（按需影片信息）"))
-        container.addView(tmdbKeyInput)
-        container.addView(UiKit.fieldLabel(this, "TMDB 反代域名（可选）"))
-        container.addView(tmdbProxyInput)
-
-        // 关于、版本号与 GitHub 开源仓库卡片
+        // 关于卡片（方案 A 左右布局：左侧纯文字版本号/仓库信息，右侧直接展示二维码，不调用电视浏览器）
         container.addView(UiKit.fieldLabel(this, "关于 ${getString(R.string.app_name)}"))
         val aboutCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = UiKit.roundedBg(this@MainActivity, UiKit.BG_CARD, 8, UiKit.BORDER_NORMAL, 1)
             setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 12))
             layoutParams = LinearLayout.LayoutParams(
@@ -1078,77 +1225,85 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) }
         }
 
-        aboutCard.addView(TextView(this).apply {
+        val aboutLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = UiKit.dp(this@MainActivity, 14)
+            }
+        }
+        aboutLeft.addView(TextView(this).apply {
             text = "当前版本：v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
             textSize = 14f
             setTextColor(UiKit.TEXT_PRIMARY)
         })
-
-        val linkView = TextView(this).apply {
+        aboutLeft.addView(TextView(this).apply {
             text = repoUrl
             textSize = 13f
-            isFocusable = true
-            isClickable = true
             setTextColor(Color.parseColor("#64B5F6"))
-            background = UiKit.listSelectorBg(this@MainActivity)
-            setPadding(UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = UiKit.dp(this@MainActivity, 4)
-                bottomMargin = UiKit.dp(this@MainActivity, 8)
-            }
-            setOnClickListener { openExternalUrl(repoUrl, fallbackTitle = "访问 GitHub 项目主页") }
-        }
-        aboutCard.addView(linkView)
+            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 6))
+        })
+        aboutLeft.addView(TextView(this).apply {
+            text = "手机扫码访问项目主页 · 点亮 Star 支持开源项目"
+            textSize = 12f
+            setTextColor(UiKit.TEXT_SECONDARY)
+        })
+        aboutCard.addView(aboutLeft)
 
-        val gitBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.START
-        }
-        gitBtnRow.addView(UiKit.tvButton(this, "访问项目主页") {
-            openExternalUrl(repoUrl, fallbackTitle = "访问 GitHub 项目主页")
+        val qrPx = UiKit.dp(this, 102)
+        aboutCard.addView(ImageView(this).apply {
+            setImageBitmap(WebConfigServer.generateQrBitmap(repoUrl, qrPx))
+            setBackgroundColor(Color.WHITE)
+            setPadding(UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5))
+            layoutParams = LinearLayout.LayoutParams(qrPx, qrPx)
         })
-        gitBtnRow.addView(UiKit.tvButton(this, "点亮 Star 支持", normalColor = Color.parseColor("#1D3557")) {
-            showGitHubQrDialog(
-                title = "为 ShellPlayer 点亮 Star",
-                url = repoUrl,
-                hint = "手机扫码打开 GitHub 页面，点击右上角 Star 即可支持项目；也可以直接点下方按钮在电视浏览器中打开。"
-            )
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
-        })
-        aboutCard.addView(gitBtnRow)
         container.addView(aboutCard)
 
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle("播放器设置")
+            .setCustomTitle(UiKit.dialogTitleView(this, "播放器设置"))
             .setView(scroll.apply { addView(container) })
             .create()
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, 0)
+            setPadding(0, UiKit.dp(this@MainActivity, 4), 0, 0)
         }
+
+        btnRow.addView(UiKit.tvButton(this, "恢复推荐值") {
+            t1Input.setText(memPreset.recommendedTier1Mb.toString())
+            t2Input.setText(memPreset.recommendedTier2Mb.toString())
+            if (hasUsb) {
+                t3Input.setText(CacheConfigHelper.recommendedTier3Mb(currentUsbAvailMb()).toString())
+            }
+            refreshCacheWarnings()
+        })
 
         btnRow.addView(UiKit.tvButton(this, "一键清理缓存") {
             val n = StorageHelper.cleanAllTempCaches(this)
             Toast.makeText(this, "已清理 $n 个临时缓存文件（含字幕与海报缓存）", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
         })
 
         btnRow.addView(UiKit.tvButton(this, "保存设置", normalColor = UiKit.ACCENT_BLUE) {
+            val parsedT1 = (t1Input.text.toString().trim().toIntOrNull() ?: memPreset.recommendedTier1Mb).coerceAtLeast(4)
+            val parsedT2 = (t2Input.text.toString().trim().toIntOrNull() ?: memPreset.recommendedTier2Mb).coerceAtLeast(parsedT1)
+            val parsedT3 = if (hasUsb) {
+                (t3Input.text.toString().trim().toIntOrNull() ?: initT3).coerceAtLeast(0)
+            } else {
+                settings.tier3UsbMb
+            }
             val selectedUsb = usbOptions[selectedUsbIdx].second
             AppStore.saveSettings(
                 this,
                 AppSettings(
                     usbCachePath = selectedUsb,
-                    tmdbApiKey = tmdbKeyInput.text.toString(),
-                    tmdbProxyHost = tmdbProxyInput.text.toString()
+                    tier1MemMb = parsedT1,
+                    tier2MemMb = parsedT2,
+                    tier3UsbMb = parsedT3
                 )
             )
             Toast.makeText(this, "设置已保存", Toast.LENGTH_SHORT).show()
@@ -1157,73 +1312,10 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = UiKit.dp(this@MainActivity, 12) }
+            ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
         })
 
         container.addView(btnRow)
         dialog.show()
-    }
-
-    private fun openExternalUrl(url: String, fallbackTitle: String) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "当前设备未安装浏览器，已切换为手机扫码打开", Toast.LENGTH_SHORT).show()
-            showGitHubQrDialog(
-                title = fallbackTitle,
-                url = url,
-                hint = "使用手机扫码即可在浏览器中访问并给项目点亮 Star。"
-            )
-        }
-    }
-
-    private fun showGitHubQrDialog(title: String, url: String, hint: String) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(UiKit.BG_SURFACE)
-            setPadding(UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18))
-        }
-
-        val qrSize = UiKit.dp(this, 210)
-        box.addView(ImageView(this).apply {
-            setImageBitmap(WebConfigServer.generateQrBitmap(url, qrSize))
-            setBackgroundColor(Color.WHITE)
-            setPadding(UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8))
-        })
-
-        box.addView(TextView(this).apply {
-            text = url
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#64B5F6"))
-            setPadding(0, UiKit.dp(this@MainActivity, 12), 0, UiKit.dp(this@MainActivity, 6))
-        })
-
-        box.addView(TextView(this).apply {
-            text = hint
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTextColor(UiKit.TEXT_SECONDARY)
-        })
-
-        val d = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setTitle(title)
-            .setView(box)
-            .setPositiveButton("关闭", null)
-            .setNeutralButton("在电视浏览器打开") { _, _ ->
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    })
-                } catch (_: Exception) {
-                    Toast.makeText(this, "当前电视未安装浏览器，请直接用手机扫码", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .create()
-        d.show()
     }
 }
