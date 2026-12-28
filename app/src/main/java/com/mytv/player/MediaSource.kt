@@ -42,6 +42,7 @@ import java.util.Locale
 import java.util.Properties
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 interface RandomAccessStream : Closeable {
@@ -50,7 +51,7 @@ interface RandomAccessStream : Closeable {
     fun read(buffer: ByteArray, offset: Int, length: Int): Int
 
     /**
-     * 线程安全中断当前阻塞中的远程网络读取（供 Seek 抢占与退出播放即时取消使用）
+     * 线程安全、非阻塞地中断当前阻塞中的远程网络读取（供 Seek 抢占与退出播放使用）
      */
     fun abort() {
         try { close() } catch (_: Exception) {}
@@ -61,8 +62,21 @@ interface MediaSource {
     fun listDirectory(path: String): List<MediaEntry>
     fun listSubtitles(dirPath: String): List<MediaEntry>
     fun getFileLength(path: String): Long
-    fun openRandomAccess(path: String): RandomAccessStream
+    fun openRandomAccess(path: String, knownLength: Long = -1L): RandomAccessStream
     fun readSmallFile(path: String, maxBytes: Int = 8 * 1024 * 1024): ByteArray
+}
+
+private object StreamAbortPool {
+    private val executor = Executors.newCachedThreadPool { r ->
+        Thread(r, "ShellStreamAbort").apply { isDaemon = true }
+    }
+
+    fun run(task: () -> Unit) {
+        try {
+            executor.execute(task)
+        } catch (_: Exception) {
+        }
+    }
 }
 
 data class SourceTestResult(
@@ -164,7 +178,6 @@ object StorageHelper {
     private fun isUsbBlockDevice(device: String): Boolean {
         if (USB_BLOCK_DEV_REGEX.matches(device)) return true
         val lower = device.lowercase(Locale.ROOT)
-        // 明确排除内置 eMMC / NAND / MTD / 虚拟回环 / 内存盘
         if (lower.contains("mmcblk0") || lower.contains("nand") || lower.contains("mtdblock") ||
             lower.contains("loop") || lower.contains("dm-") || lower.contains("zram") ||
             lower.contains("tmpfs") || lower.contains("rootfs") || lower.contains("/data/media")
@@ -181,7 +194,6 @@ object StorageHelper {
         if (isInternalPath(canonicalPath)) return false
         val mounts = readProcMounts()
         if (mounts.isEmpty()) {
-            // 极少数受 SELinux 限制无法读 /proc/mounts 的新系统，仅信任 API 21+ Removable 标记
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 try { Environment.isExternalStorageRemovable(File(canonicalPath)) } catch (_: Exception) { false }
             } else false
@@ -199,14 +211,14 @@ object StorageHelper {
         if (best.mountPoint == "/") return false
         if (isUsbBlockDevice(best.device)) return true
 
-        // 兼容 Android 6+ FUSE/sdcardfs 包装层（如 /storage/XXXX-XXXX -> 底层 /mnt/media_rw/XXXX-XXXX）
         val isFuseWrapper = best.fsType == "fuse" || best.fsType == "sdcardfs" || best.device == "/dev/fuse"
         if (isFuseWrapper) {
             if (best.device.contains("/data/media", ignoreCase = true)) return false
             val volName = best.mountPoint.trimEnd('/').substringAfterLast('/')
             if (volName.isNotBlank() && volName != "emulated" && volName != "self" && volName != "sdcard0") {
                 val backingMediaRw = mounts.firstOrNull { m ->
-                    m.mountPoint == "/mnt/media_rw/$volName" || m.mountPoint.endsWith("/$volName") && m.mountPoint != best.mountPoint
+                    m.mountPoint == "/mnt/media_rw/$volName" ||
+                        (m.mountPoint.endsWith("/$volName") && m.mountPoint != best.mountPoint)
                 }
                 if (backingMediaRw != null && isUsbBlockDevice(backingMediaRw.device)) {
                     return true
@@ -383,11 +395,12 @@ class LocalMediaSource : MediaSource {
 
     override fun getFileLength(path: String): Long = File(path).length()
 
-    override fun openRandomAccess(path: String): RandomAccessStream {
+    override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
         val raf = RandomAccessFile(File(path), "r")
+        val len = if (knownLength > 0L) knownLength else raf.length()
         return object : RandomAccessStream {
             @Volatile private var aborted = false
-            override fun length(): Long = raf.length()
+            override fun length(): Long = len
             override fun seek(position: Long) {
                 if (aborted) throw IOException("Local stream aborted")
                 raf.seek(position)
@@ -423,7 +436,7 @@ class LocalMediaSource : MediaSource {
     }
 }
 
-// ==================== SMB 3.0 / 2.0 / 1.0 自动探测驱动（支持安全 abort() 中断） ====================
+// ==================== SMB 3.0 / 2.0 / 1.0 自动探测驱动（非阻塞 abort() 中断） ====================
 
 class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -580,11 +593,11 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
         }
     }
 
-    override fun openRandomAccess(path: String): RandomAccessStream {
+    override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
         return executeWithAutoDialect { ctx, _ ->
             val smbFile = SmbFile(buildSmbUrl(path, false), ctx)
             val raf = smbFile.openRandomAccess("r")
-            val len = raf.length()
+            val len = if (knownLength > 0L) knownLength else raf.length()
             object : RandomAccessStream {
                 private val stateLock = Any()
                 @Volatile private var aborted = false
@@ -614,8 +627,11 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                 override fun abort() {
                     aborted = true
                     val t = synchronized(stateLock) { readerThread }
-                    try { raf.close() } catch (_: Exception) {}
+                    // 先中断正在阻塞等待 SMB 响应的读取线程，再异步关流，避免阻塞调用方 HTTP 线程
                     t?.interrupt()
+                    StreamAbortPool.run {
+                        try { raf.close() } catch (_: Exception) {}
+                    }
                 }
 
                 override fun close() {
@@ -692,7 +708,7 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 }
 
-// ==================== FTP 驱动（64 位大文件 / UTF-8 & GB18030 自动探测 / 支持 abort() 中断） ====================
+// ==================== FTP 驱动（64 位大文件 / UTF-8 & GB18030 自动探测 / 免重复查长度 + 异步 abort） ====================
 
 class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -979,8 +995,9 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         return 0L
     }
 
-    override fun openRandomAccess(path: String): RandomAccessStream {
-        val totalLen = getFileLength(path)
+    override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
+        // 代理已掌握精确长度时直接跳过额外 SIZE 建连往返，大幅加速 VPN 下 Seek 重连
+        val totalLen = if (knownLength > 0L) knownLength else getFileLength(path)
         return object : RandomAccessStream {
             private val stateLock = Any()
             @Volatile private var aborted = false
@@ -1002,7 +1019,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     val existing = ins
                     if (existing != null && streamPos == cursor) return existing
                 }
-                closeStreamOnly()
+                closeStreamOnly(async = false)
                 var lastErr = "无法打开文件流"
                 for (enc in encodingTryOrder(path)) {
                     if (aborted) throw IOException("FTP stream aborted")
@@ -1022,8 +1039,10 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                             }
                         }
                         if (killed) {
-                            try { s.close() } catch (_: Exception) {}
-                            try { ftp.disconnect() } catch (_: Exception) {}
+                            StreamAbortPool.run {
+                                try { s.close() } catch (_: Exception) {}
+                                try { ftp.disconnect() } catch (_: Exception) {}
+                            }
                             throw IOException("FTP stream aborted")
                         }
                         return s
@@ -1047,7 +1066,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                 return n
             }
 
-            private fun closeStreamOnly() {
+            private fun closeStreamOnly(async: Boolean) {
                 val s: InputStream?
                 val c: FTPClient?
                 synchronized(stateLock) {
@@ -1057,18 +1076,21 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     client = null
                     streamPos = -1L
                 }
-                try { s?.close() } catch (_: Exception) {}
-                try { c?.disconnect() } catch (_: Exception) {}
+                val action = {
+                    try { s?.close() } catch (_: Exception) {}
+                    try { c?.disconnect() } catch (_: Exception) {}
+                }
+                if (async) StreamAbortPool.run(action) else action()
             }
 
             override fun abort() {
                 aborted = true
-                closeStreamOnly()
+                closeStreamOnly(async = true)
             }
 
             override fun close() {
                 aborted = true
-                closeStreamOnly()
+                closeStreamOnly(async = false)
             }
         }
     }
@@ -1130,7 +1152,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 }
 
-// ==================== WebDAV 驱动（OkHttp 3.12.13 + TLS 1.2 + Call.cancel() 即时中断） ====================
+// ==================== WebDAV 驱动（OkHttp 3.12.13 + TLS 1.2 + 免重复 HEAD + Call.cancel() 即时中断） ====================
 
 class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
 
@@ -1326,8 +1348,9 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
         }
     }
 
-    override fun openRandomAccess(path: String): RandomAccessStream {
-        val totalLen = getFileLength(path)
+    override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
+        // 代理已掌握精确长度时直接跳过额外 HEAD 请求，加速 Seek 重连
+        val totalLen = if (knownLength > 0L) knownLength else getFileLength(path)
         val url = buildUrl(path, false)
         return object : RandomAccessStream {
             private val stateLock = Any()
@@ -1351,7 +1374,7 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                     val existing = ins
                     if (existing != null && streamPos == cursor) return existing
                 }
-                closeStreamOnly()
+                closeStreamOnly(async = false)
                 if (aborted) throw IOException("WebDAV stream aborted")
 
                 val targetOffset = cursor
@@ -1391,8 +1414,10 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                     }
                 }
                 if (killed) {
-                    try { stream.close() } catch (_: Exception) {}
-                    try { resp.close() } catch (_: Exception) {}
+                    StreamAbortPool.run {
+                        try { stream.close() } catch (_: Exception) {}
+                        try { resp.close() } catch (_: Exception) {}
+                    }
                     throw IOException("WebDAV stream aborted")
                 }
 
@@ -1422,7 +1447,7 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                 return n
             }
 
-            private fun closeStreamOnly() {
+            private fun closeStreamOnly(async: Boolean) {
                 val c: Call?
                 val s: InputStream?
                 val r: Response?
@@ -1436,18 +1461,21 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                     streamPos = -1L
                 }
                 try { c?.cancel() } catch (_: Exception) {}
-                try { s?.close() } catch (_: Exception) {}
-                try { r?.close() } catch (_: Exception) {}
+                val closeAction = {
+                    try { s?.close() } catch (_: Exception) {}
+                    try { r?.close() } catch (_: Exception) {}
+                }
+                if (async) StreamAbortPool.run(closeAction) else closeAction()
             }
 
             override fun abort() {
                 aborted = true
-                closeStreamOnly()
+                closeStreamOnly(async = true)
             }
 
             override fun close() {
                 aborted = true
-                closeStreamOnly()
+                closeStreamOnly(async = false)
             }
         }
     }
