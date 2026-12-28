@@ -110,10 +110,6 @@ class WebConfigServer(
                             arr.put(o)
                         }
                         put("shortcuts", arr)
-                        val s = AppStore.getSettings(context)
-                        put("tmdbApiKey", s.tmdbApiKey)
-                        put("tmdbProxyHost", s.tmdbProxyHost)
-                        put("hasDefaultTmdbKey", BuildConfig.DEFAULT_TMDB_API_KEY.isNotBlank())
                     }
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", resp.toString())
                 }
@@ -140,19 +136,6 @@ class WebConfigServer(
                         AppStore.deleteShortcut(context, id)
                         onDataChanged()
                     }
-                    sendResponse(output, "200 OK", "application/json; charset=utf-8", """{"ok":true}""")
-                }
-                method == "POST" && path == "/api/settings" -> {
-                    val json = JSONObject(bodyStr)
-                    val old = AppStore.getSettings(context)
-                    AppStore.saveSettings(
-                        context,
-                        old.copy(
-                            tmdbApiKey = json.optString("tmdbApiKey", old.tmdbApiKey),
-                            tmdbProxyHost = json.optString("tmdbProxyHost", old.tmdbProxyHost)
-                        )
-                    )
-                    onDataChanged()
                     sendResponse(output, "200 OK", "application/json; charset=utf-8", """{"ok":true}""")
                 }
                 else -> {
@@ -215,13 +198,38 @@ class WebConfigServer(
         output.flush()
     }
 
-    private fun renderHtml(): String = """
+    private fun renderHtml(): String {
+        val zh = I18n.isChinese()
+        val htmlLang = if (zh) "zh-CN" else "en"
+        val title = if (zh) "外壳播放器 · 手机配置" else "ShellPlayer · Mobile Config"
+        val hConnect = if (zh) "连接网络服务器（SMB / FTP / WebDAV）" else "Connect Network Server (SMB / FTP / WebDAV)"
+        val lProto = if (zh) "协议类型" else "Protocol"
+        val optSmb = if (zh) "SMB 共享（自动探测 3.0 → 2.0 → 1.0）" else "SMB Share (Auto 3.0 → 2.0 → 1.0)"
+        val optFtp = if (zh) "FTP 服务器（UTF-8 / 被动模式）" else "FTP Server (UTF-8 / Passive)"
+        val optDav = if (zh) "WebDAV（兼容 Alist / NAS / HTTPS）" else "WebDAV (Alist / NAS / HTTPS)"
+        val lHostSmb = if (zh) "服务器 IP / 主机名 *" else "Server IP / Host *"
+        val lHostFtp = if (zh) "FTP 服务器 IP / 主机名 *" else "FTP Server IP / Host *"
+        val lHostDav = if (zh) "WebDAV 完整地址 *" else "WebDAV Full URL *"
+        val lPort = if (zh) "端口" else "Port"
+        val lUser = if (zh) "用户名（匿名访问留空）" else "Username (leave blank for guest)"
+        val lPass = if (zh) "密码" else "Password"
+        val btnTest = if (zh) "连接测试并在电视直接进入" else "Test & Open on TV"
+        val tipConnect = if (zh) "测试成功后电视会自动进入目录浏览，找到想看的文件夹点【保存并钉到首页】即可。" else "Once connected, your TV opens the folder automatically. Select \"Pin to Home\" inside any folder to save it."
+        val hShortcuts = if (zh) "电视首页现有快捷文件夹" else "Saved Shortcut Folders on TV"
+        val loadingTxt = if (zh) "加载中..." else "Loading..."
+        val emptyTxt = if (zh) "暂无快捷文件夹" else "No saved shortcut folders"
+        val delTxt = if (zh) "删除" else "Delete"
+        val testingPre = if (zh) "正在测试 " else "Testing "
+        val testingPost = if (zh) " 连接..." else " connection..."
+        val openedMsg = if (zh) "\\n电视端已自动进入浏览！" else "\\nOpened on TV!"
+
+        return """
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="$htmlLang">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>外壳播放器 · 手机配置</title>
+<title>$title</title>
 <style>
 body{background:#0f1115;color:#f5f7fa;font-family:-apple-system,sans-serif;margin:0;padding:16px}
 .card{background:#1b1f27;border:1px solid #2a303c;border-radius:10px;padding:16px;margin-bottom:14px}
@@ -239,42 +247,37 @@ button.del{flex:0 0 auto;background:#c62828;padding:6px 12px;font-size:13px}
 </head>
 <body>
 <div class="card">
-  <h2>连接网络服务器（SMB / FTP / WebDAV）</h2>
-  <label>协议类型</label>
+  <h2>$hConnect</h2>
+  <label>$lProto</label>
   <select id="proto" onchange="onProtoChange()">
-    <option value="SMB">SMB 共享（自动探测 3.0 → 2.0 → 1.0）</option>
-    <option value="FTP">FTP 服务器（UTF-8 / 被动模式）</option>
-    <option value="WEBDAV">WebDAV（兼容 Alist / NAS / HTTPS）</option>
+    <option value="SMB">$optSmb</option>
+    <option value="FTP">$optFtp</option>
+    <option value="WEBDAV">$optDav</option>
   </select>
-  <label id="hostLabel">服务器 IP / 主机名 *</label>
+  <label id="hostLabel">$lHostSmb</label>
   <input id="host" placeholder="192.168.1.9">
   <div id="portWrap">
-    <label>端口</label>
+    <label>$lPort</label>
     <input id="port" type="number" value="445">
   </div>
-  <label>用户名（匿名访问留空）</label><input id="username">
-  <label>密码</label><input id="password" type="password">
+  <label>$lUser</label><input id="username">
+  <label>$lPass</label><input id="password" type="password">
   <div class="row">
-    <button onclick="testAndOpen()">连接测试并在电视直接进入</button>
+    <button onclick="testAndOpen()">$btnTest</button>
   </div>
-  <div class="tip">测试成功后电视会自动进入目录浏览，找到想看的文件夹点【保存并钉到首页】即可。</div>
+  <div class="tip">$tipConnect</div>
   <div id="msg"></div>
 </div>
 
 <div class="card">
-  <h2>TMDB 影片信息配置</h2>
-  <div id="tmdbHint" class="tip">按需查询电影海报、评分与简介</div>
-  <label>TMDB API Key（可选，填入后覆盖内置默认 Key）</label><input id="tmdbKey" placeholder="留空即使用内置默认 Key">
-  <label>自定义反代域名（可选，解决直连超时）</label><input id="tmdbProxy" placeholder="例如 https://api.tmdb.org">
-  <div class="row"><button onclick="saveSettings()">保存设置</button></div>
-</div>
-
-<div class="card">
-  <h2>电视首页现有快捷方式</h2>
-  <div id="list">加载中...</div>
+  <h2>$hShortcuts</h2>
+  <div id="list">$loadingTxt</div>
 </div>
 
 <script>
+function esc(s){
+  return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function onProtoChange(){
   const p = document.getElementById('proto').value;
   const hl = document.getElementById('hostLabel');
@@ -282,17 +285,17 @@ function onProtoChange(){
   const pw = document.getElementById('portWrap');
   const pt = document.getElementById('port');
   if(p === 'SMB'){
-    hl.innerText = '服务器 IP / 主机名 *';
+    hl.innerText = '$lHostSmb';
     h.placeholder = '192.168.1.9';
     pw.style.display = 'block';
     pt.value = '445';
   } else if(p === 'FTP'){
-    hl.innerText = 'FTP 服务器 IP / 主机名 *';
+    hl.innerText = '$lHostFtp';
     h.placeholder = '192.168.1.9';
     pw.style.display = 'block';
     pt.value = '21';
   } else {
-    hl.innerText = 'WebDAV 完整地址 *';
+    hl.innerText = '$lHostDav';
     h.placeholder = 'http://192.168.1.9:5244/dav';
     pw.style.display = 'none';
   }
@@ -300,7 +303,7 @@ function onProtoChange(){
 async function testAndOpen(){
   const p = document.getElementById('proto').value;
   document.getElementById('msg').style.color = '#ffa726';
-  document.getElementById('msg').innerText = '正在测试 ' + p + ' 连接...';
+  document.getElementById('msg').innerText = '$testingPre' + p + '$testingPost';
   const r = await fetch('/api/test-and-open',{
     method:'POST',
     body:JSON.stringify({
@@ -313,32 +316,20 @@ async function testAndOpen(){
   });
   const d = await r.json();
   document.getElementById('msg').style.color = d.success ? '#80cbc4' : '#ef9a9a';
-  document.getElementById('msg').innerText = d.success ? (d.message + '\n电视端已自动进入浏览！') : d.message;
+  document.getElementById('msg').innerText = d.success ? (d.message + '$openedMsg') : d.message;
 }
 async function delItem(id){
   await fetch('/api/delete',{method:'POST',body:JSON.stringify({id})});
   loadState();
 }
-async function saveSettings(){
-  await fetch('/api/settings',{method:'POST',body:JSON.stringify({
-    tmdbApiKey: document.getElementById('tmdbKey').value,
-    tmdbProxyHost: document.getElementById('tmdbProxy').value
-  })});
-  alert('设置已保存到电视');
-}
 async function loadState(){
   const r = await fetch('/api/state');
   const d = await r.json();
-  document.getElementById('tmdbKey').value = d.tmdbApiKey || '';
-  document.getElementById('tmdbProxy').value = d.tmdbProxyHost || '';
-  document.getElementById('tmdbHint').innerText = d.hasDefaultTmdbKey
-    ? '状态：已内置默认 TMDB Key（留空即可直接使用，填入则优先用自定义 Key）'
-    : '状态：未内置默认 Key，如需查询电影简介请在此填入 TMDB API Key';
   const el = document.getElementById('list');
-  if(!d.shortcuts.length){ el.innerText = '暂无快捷方式'; return; }
+  if(!d.shortcuts.length){ el.innerText = '$emptyTxt'; return; }
   el.innerHTML = d.shortcuts.map(x =>
-    '<div class="item"><div><div>' + x.name + '</div><div class="sub">' + x.type + ' · ' + (x.displaySubtitle || x.path) + '</div></div>' +
-    '<button class="del" onclick="delItem(\'' + x.id + '\')">删除</button></div>'
+    '<div class="item"><div><div>' + esc(x.name) + '</div><div class="sub">' + esc(x.type) + ' · ' + esc(x.displaySubtitle || x.path) + '</div></div>' +
+    '<button class="del" onclick="delItem(\'' + esc(x.id) + '\')">$delTxt</button></div>'
   ).join('');
 }
 loadState();
@@ -346,6 +337,7 @@ loadState();
 </body>
 </html>
 """.trimIndent()
+    }
 
     companion object {
         fun getLocalLanIp(): String? {
