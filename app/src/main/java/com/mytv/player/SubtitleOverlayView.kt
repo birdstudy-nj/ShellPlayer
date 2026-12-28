@@ -35,7 +35,8 @@ class SubtitleOverlayView(context: Context) : View(context) {
         val spans: List<SubtitleSpan>,
         val totalWidth: Float,
         val maxFontPx: Float,
-        val lineHeight: Float
+        val lineHeight: Float,
+        val isAssCue: Boolean
     )
 
     fun updateSettings(newSettings: SubtitleSettings) {
@@ -53,15 +54,12 @@ class SubtitleOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (activeCues.isEmpty() || width <= 0 || height <= 0) return
 
-        // 以屏幕高度 4.6% 为 100% 基准字号，适配 720p / 1080p / 4K 电视屏
-        val basePx = height * 0.046f * (settings.scalePercent / 100f)
         val maxLineWidth = width * 0.88f
-
         val bottomCues = activeCues.filter { !it.alignTop }
         val topCues = activeCues.filter { it.alignTop }
 
         if (bottomCues.isNotEmpty()) {
-            val rows = buildMeasuredRows(bottomCues, basePx, maxLineWidth)
+            val rows = buildMeasuredRows(bottomCues, maxLineWidth)
             val marginPx = height * (settings.bottomMarginPercent / 100f)
             val totalHeight = rows.sumOf { it.lineHeight.toDouble() }.toFloat()
             val startY = (height - marginPx - totalHeight).coerceAtLeast(height * 0.05f)
@@ -69,20 +67,20 @@ class SubtitleOverlayView(context: Context) : View(context) {
         }
 
         if (topCues.isNotEmpty()) {
-            val rows = buildMeasuredRows(topCues, basePx, maxLineWidth)
+            val rows = buildMeasuredRows(topCues, maxLineWidth)
             drawRows(canvas, rows, height * 0.06f)
         }
     }
 
     private fun buildMeasuredRows(
         cues: List<SubtitleCue>,
-        basePx: Float,
         maxWidth: Float
     ): List<MeasuredRow> {
         val result = mutableListOf<MeasuredRow>()
         for (cue in cues) {
+            val cueBasePx = resolveCueBasePx(cue.isAss)
             for (line in cue.lines) {
-                wrapLine(line, basePx, maxWidth, result)
+                wrapLine(line, cueBasePx, cue.isAss, maxWidth, result)
             }
         }
         return result
@@ -90,7 +88,8 @@ class SubtitleOverlayView(context: Context) : View(context) {
 
     private fun wrapLine(
         line: SubtitleLine,
-        basePx: Float,
+        cueBasePx: Float,
+        isAssCue: Boolean,
         maxWidth: Float,
         out: MutableList<MeasuredRow>
     ) {
@@ -99,18 +98,19 @@ class SubtitleOverlayView(context: Context) : View(context) {
 
         fun flushRow() {
             if (curSpans.isEmpty()) return
-            var maxPx = basePx
+            var maxPx = 0f
             for (sp in curSpans) {
-                val px = resolveFontPx(basePx, sp)
+                val px = resolveFontPx(cueBasePx, isAssCue, sp)
                 if (px > maxPx) maxPx = px
             }
-            out.add(MeasuredRow(curSpans, curWidth, maxPx, maxPx * 1.28f))
+            if (maxPx <= 0f) maxPx = cueBasePx
+            out.add(MeasuredRow(curSpans, curWidth, maxPx, maxPx * 1.28f, isAssCue))
             curSpans = mutableListOf()
             curWidth = 0f
         }
 
         for (span in line.spans) {
-            val px = resolveFontPx(basePx, span)
+            val px = resolveFontPx(cueBasePx, isAssCue, span)
             fillPaint.textSize = px
             val fullW = fillPaint.measureText(span.text)
             if (curWidth + fullW <= maxWidth) {
@@ -126,7 +126,6 @@ class SubtitleOverlayView(context: Context) : View(context) {
                 val avail = (maxWidth - curWidth).coerceAtLeast(px)
                 var count = fillPaint.breakText(text, start, text.length, true, avail, null)
                 if (count <= 0) count = 1
-                // 英文尽量在空格处断行
                 if (start + count < text.length && text[start + count - 1].isLetterOrDigit()) {
                     val lastSpace = text.lastIndexOf(' ', start + count - 1)
                     if (lastSpace > start) {
@@ -151,7 +150,6 @@ class SubtitleOverlayView(context: Context) : View(context) {
         val padH = height * 0.018f
         val padV = height * 0.010f
 
-        // 统一半透明或深黑底框（按整块内容最大宽度绘制，视觉最整洁）
         if (settings.bgMode > 0) {
             val maxRowW = rows.maxOf { it.totalWidth }
             val totalH = rows.sumOf { it.lineHeight.toDouble() }.toFloat()
@@ -172,16 +170,13 @@ class SubtitleOverlayView(context: Context) : View(context) {
         var yCursor = startY
         for (row in rows) {
             var xCursor = (width - row.totalWidth) / 2f
-            // 底部基线对齐，保证同一行内中英文大小混排时下沿整齐
             val baseline = yCursor + row.maxFontPx * 1.02f
+            val cueBasePx = resolveCueBasePx(row.isAssCue)
 
             for (span in row.spans) {
-                val px = resolveFontPx(
-                    height * 0.046f * (settings.scalePercent / 100f),
-                    span
-                )
+                val px = resolveFontPx(cueBasePx, row.isAssCue, span)
                 fillPaint.textSize = px
-                fillPaint.color = resolveColor(span)
+                fillPaint.color = resolveColor(row.isAssCue, span)
 
                 if (strokeFactor > 0f) {
                     strokePaint.textSize = px
@@ -195,16 +190,25 @@ class SubtitleOverlayView(context: Context) : View(context) {
         }
     }
 
-    private fun resolveFontPx(basePx: Float, span: SubtitleSpan): Float {
-        return if (settings.preserveAssStyle) {
-            (basePx * span.relativeScale).coerceAtLeast(12f)
+    private fun resolveCueBasePx(isAssCue: Boolean): Float {
+        val pct = if (isAssCue && settings.preserveAssStyle) {
+            settings.assScalePercent
         } else {
-            basePx
+            settings.scalePercent
+        }
+        return height * 0.046f * (pct / 100f)
+    }
+
+    private fun resolveFontPx(cueBasePx: Float, isAssCue: Boolean, span: SubtitleSpan): Float {
+        return if (isAssCue && settings.preserveAssStyle) {
+            (cueBasePx * span.relativeScale).coerceAtLeast(12f)
+        } else {
+            cueBasePx
         }
     }
 
-    private fun resolveColor(span: SubtitleSpan): Int {
-        return if (settings.preserveAssStyle && span.colorOverride != null) {
+    private fun resolveColor(isAssCue: Boolean, span: SubtitleSpan): Int {
+        return if (isAssCue && settings.preserveAssStyle && span.colorOverride != null) {
             span.colorOverride
         } else {
             settings.colorValue()
