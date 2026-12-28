@@ -58,7 +58,8 @@ enum class AspectMode(private val zhLabel: String, private val enLabel: String) 
 }
 
 data class SubtitleSettings(
-    val scalePercent: Int = 100,       // 60 ~ 200
+    val scalePercent: Int = 100,       // 60 ~ 200（SRT / 统一覆盖）
+    val assScalePercent: Int = 100,    // 60 ~ 200（ASS 保留样式独立缩放）
     val bottomMarginPercent: Int = 8,  // 2 ~ 45
     val colorIndex: Int = 0,           // 0=白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
     val strokeMode: Int = 1,           // 0=无, 1=细描边, 2=粗描边
@@ -379,6 +380,7 @@ object AppStore {
     private const val KEY_SUB_BG = "sub_bg"
     private const val KEY_SUB_ASS = "sub_preserve_ass"
     private const val MAX_RECORDS = 60
+    private const val KEY_SUB_ASS_SCALE = "sub_ass_scale"
 
     fun getShortcuts(context: Context): MutableList<ShortcutItem> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -525,6 +527,7 @@ object AppStore {
         val p = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         return SubtitleSettings(
             scalePercent = p.getInt(KEY_SUB_SCALE, 100).coerceIn(60, 200),
+            assScalePercent = p.getInt(KEY_SUB_ASS_SCALE, 100).coerceIn(60, 200),
             bottomMarginPercent = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45),
             colorIndex = p.getInt(KEY_SUB_COLOR, 0).coerceIn(0, SubtitleSettings.COLOR_VALUES.lastIndex),
             strokeMode = p.getInt(KEY_SUB_STROKE, 1).coerceIn(0, 2),
@@ -537,6 +540,7 @@ object AppStore {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_SUB_SCALE, s.scalePercent)
+            .putInt(KEY_SUB_ASS_SCALE, s.assScalePercent)
             .putInt(KEY_SUB_MARGIN, s.bottomMarginPercent)
             .putInt(KEY_SUB_COLOR, s.colorIndex)
             .putInt(KEY_SUB_STROKE, s.strokeMode)
