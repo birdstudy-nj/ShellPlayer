@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object AdaptiveCacheProxy {
 
-    private const val CHUNK_SIZE = 512 * 1024       // 保持 512KB 块大小，兼顾 VPN 吞吐与定位粒度
+    private const val CHUNK_SIZE = 512 * 1024       // 保持 512KB 块大小（1MB = 2 块）
     private const val STREAM_SUB_READ = 32 * 1024   // 32KB 渐进吐出，Seek 后首批数据毫秒级返回
     private const val MAX_CONSECUTIVE_ZERO_READS = 10
 
@@ -74,6 +74,10 @@ object AdaptiveCacheProxy {
         val p = ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "")
         val settings = AppStore.getSettings(context)
+        val t1Mb = CacheConfigHelper.effectiveTier1Mb(settings)
+        val t2Mb = CacheConfigHelper.effectiveTier2Mb(settings)
+        val t3Mb = CacheConfigHelper.effectiveTier3Mb(settings)
+
         val session = StreamSession(
             token = token,
             context = context.applicationContext,
@@ -82,6 +86,9 @@ object AdaptiveCacheProxy {
             fileName = fileName,
             totalLength = fileLength,
             configuredUsbPath = settings.usbCachePath,
+            tier1TargetMb = t1Mb,
+            tier2TargetMb = t2Mb,
+            tier3TargetMb = t3Mb,
             initialSniffer = sniffer,
             onAlert = onAlert
         )
@@ -118,7 +125,6 @@ object AdaptiveCacheProxy {
         }
         val trimmed = rangeHeader.trim()
         if (!trimmed.startsWith("bytes=", ignoreCase = true)) {
-            // 非 bytes 单位按 RFC 7233 忽略 Range，回退完整文件响应
             return RangeParseResult(isRangeRequest = false, valid = true, start = 0L, end = total - 1)
         }
         val spec = trimmed.substring(6).substringBefore(",").trim()
@@ -150,7 +156,6 @@ object AdaptiveCacheProxy {
                 }
             }
         } else {
-            // suffix-byte-range-spec: bytes=-500
             val suffixLen = ePart.toLongOrNull()
             if (suffixLen == null || suffixLen <= 0L) {
                 RangeParseResult(isRangeRequest = true, valid = false, start = 0L, end = 0L)
@@ -211,8 +216,6 @@ object AdaptiveCacheProxy {
             val contentLen = (rangeEnd - rangeStart + 1).coerceAtLeast(0L)
             val mime = MediaFormats.mimeType(session.fileName)
 
-            // Android 5.0+ MediaHTTPConnection 在 200 OK 时调用 32 位 getContentLength()，
-            // 对 >2GB 文件会溢出返回 -1；强制返回 206 + Content-Range 触发 64 位 Long.parseLong 解析。
             val forcePartialForLargeFile =
                 !parsedRange.isRangeRequest &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP &&
@@ -237,13 +240,11 @@ object AdaptiveCacheProxy {
 
             if (method == "HEAD") return
 
-            // 末尾索引探测（MKV Cues / MP4 moov）：独立通道直读，不扰动主预读游标
             if (session.isTailProbe(rangeStart, contentLen)) {
                 session.serveTailDirectly(rangeStart, contentLen, output)
                 return
             }
 
-            // 原子抢占主播放连接，并经统一调度入口抢占底层过期预读任务
             attachedSession = session
             myGen = session.activateMainClient(socket, rangeStart)
 
@@ -304,6 +305,9 @@ object AdaptiveCacheProxy {
         val fileName: String,
         val totalLength: Long,
         private val configuredUsbPath: String,
+        private val tier1TargetMb: Int,
+        private val tier2TargetMb: Int,
+        private val tier3TargetMb: Int,
         initialSniffer: MkvLiveSubtitleSniffer?,
         private val onAlert: (String) -> Unit
     ) {
@@ -312,13 +316,11 @@ object AdaptiveCacheProxy {
         private val clientLock = Any()
         private val closed = AtomicBoolean(false)
 
-        // 主播放连接代数与 Socket 严格在同一把 clientLock 下原子更新
         @Volatile private var currentMainGen: Long = 0L
         private var activeMainSocket: Socket? = null
 
-        // Seek 调度与底层远程流抢占状态（均在 lock 保护下读写）
         private var seekGeneration: Long = 0L
-        private var fetchingChunkIdx: Long = -1L     // 进入远程 open/seek 前即登记，堵死 activeChunkIdx==-1 漏判窗口
+        private var fetchingChunkIdx: Long = -1L
         private var activeFetchStream: RandomAccessStream? = null
         private var activeChunkIdx: Long = -1L
         private var activeChunkBuf: ByteArray? = null
@@ -333,9 +335,11 @@ object AdaptiveCacheProxy {
             Thread(r, "ShellSubSniff").apply { isDaemon = true }
         }
 
-        // 兼容低内存安卓 4.4.2：按最大堆内存 20% 封顶（最低 6MB，常规设备保持 20MB）
+        private val tier1Chunks: Int = (tier1TargetMb * 2).coerceAtLeast(8)
+        private val tier2Chunks: Int = (tier2TargetMb * 2).coerceAtLeast(tier1Chunks)
+
         @Volatile private var tier: Int = 1
-        @Volatile private var maxChunks: Int = computeInitialTier1Chunks()
+        @Volatile private var maxChunks: Int = tier1Chunks
         @Volatile private var lastUpgradeTimeMs: Long = System.currentTimeMillis()
         @Volatile private var playbackStarted: Boolean = false
         @Volatile private var lastAlert: String = ""
@@ -345,10 +349,9 @@ object AdaptiveCacheProxy {
 
         private val ramChunks = LinkedHashMap<Long, ByteArray>(64, 0.75f, false)
 
-        // T3 外接 U 盘环形缓存 + 槽位回收队列 + 原子 Pin 锁
         private var usbFile: File? = null
         private var usbRaf: RandomAccessFile? = null
-        private var usbSlotCount: Int = 600 // 300MB
+        private var usbSlotCount: Int = (tier3TargetMb * 2).coerceAtLeast(0)
         private val usbChunkToSlot = LinkedHashMap<Long, Int>(600, 0.75f, false)
         private val usbChunkLen = HashMap<Long, Int>(600)
         private val freeUsbSlots = ArrayDeque<Int>()
@@ -362,12 +365,6 @@ object AdaptiveCacheProxy {
         private val tailLock = Any()
         private var tailCacheStart: Long = -1L
         private var tailCacheBytes: ByteArray? = null
-
-        private fun computeInitialTier1Chunks(): Int {
-            val maxHeap = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024 * 1024)
-            val safeBytes = (maxHeap * 20 / 100).coerceIn(6L * 1024 * 1024, 20L * 1024 * 1024)
-            return (safeBytes / CHUNK_SIZE).toInt().coerceAtLeast(12)
-        }
 
         fun isClosed(): Boolean = closed.get()
 
@@ -400,10 +397,6 @@ object AdaptiveCacheProxy {
             }
         }
 
-        /**
-         * 统一 Seek / 位置调度入口（供 activateMainClient 与 readAt 共用）：
-         * 返回需要在锁外立即 abort() 的过期远程流（若无需中断则返回 null）。
-         */
         private fun scheduleTargetPositionLocked(offset: Long, forcePreempt: Boolean): RandomAccessStream? {
             val targetChunk = (offset / CHUNK_SIZE).coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
             val prevCursor = readChunkCursor
@@ -644,7 +637,21 @@ object AdaptiveCacheProxy {
                         break
                     }
 
-                    val buf = ByteArray(expectedLen)
+                    val buf: ByteArray = try {
+                        ByteArray(expectedLen)
+                    } catch (_: OutOfMemoryError) {
+                        // 用户手动设置了高于设备承载的内存值时的防崩兜底：自动收缩一半缓存并释放内存
+                        synchronized(lock) {
+                            val shrinkTo = (ramChunks.size / 2).coerceAtLeast(8)
+                            maxChunks = shrinkTo
+                            evictRamIfNeededLocked()
+                            if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                        }
+                        emitAlert("内存占用过高，已自动安全缩减纯内存缓存至 ${maxChunks / 2}MB")
+                        try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+
                     try {
                         if (stream == null) {
                             val opened = source.openRandomAccess(filePath, totalLength)
@@ -657,7 +664,6 @@ object AdaptiveCacheProxy {
                                     stream = opened
                                     streamPos = 0L
                                     if (seekGeneration != mySeekGen) {
-                                        // 建连期间发生新 Seek：复用刚建好的连接，免重连直接跳新目标块
                                         if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                                         0
                                     } else {
@@ -710,7 +716,7 @@ object AdaptiveCacheProxy {
 
                             val step = minOf(STREAM_SUB_READ, expectedLen - readTotal)
                             val n = curStream.read(buf, readTotal, step)
-                            if (n < 0) break // 提前 EOF
+                            if (n < 0) break
                             if (n == 0) {
                                 zeroReads++
                                 if (zeroReads >= MAX_CONSECUTIVE_ZERO_READS) {
@@ -751,7 +757,6 @@ object AdaptiveCacheProxy {
                             continue
                         }
 
-                        // 严格完整性校验：未读满 expectedLen 绝不写入完整缓存，防止假 EOF 黑屏
                         if (readTotal != expectedLen) {
                             synchronized(lock) {
                                 if (activeChunkBuf === buf) clearActiveChunkLocked()
@@ -805,7 +810,7 @@ object AdaptiveCacheProxy {
 
         private fun findNextChunkToFetchLocked(): Long {
             val base = readChunkCursor.coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
-            val lookAheadLimit = (base + maxChunks - 4).coerceAtMost(totalChunks - 1)
+            val lookAheadLimit = (base + (maxChunks - 4).coerceAtLeast(4)).coerceAtMost(totalChunks - 1)
             for (c in base..lookAheadLimit) {
                 if (!hasChunkLocked(c)) return c
             }
@@ -820,11 +825,6 @@ object AdaptiveCacheProxy {
             }
         }
 
-        /**
-         * 仅接受完整且未过期的 Chunk 提交：
-         * - 校验 expectedSeekGen（写盘前 + 正式登记前双重核对）
-         * - USB 槽位分配与 Pin 在同一锁块原子完成
-         */
         private fun commitCompleteChunk(chunkIdx: Long, completeData: ByteArray, expectedSeekGen: Long): Boolean {
             val useDisk = synchronized(lock) {
                 if (closed.get() || seekGeneration != expectedSeekGen) {
@@ -848,7 +848,6 @@ object AdaptiveCacheProxy {
                 }
             }
 
-            // USB 模式：在同一把锁内原子完成代数检查、槽位分配与加 Pin
             val slot: Int = synchronized(lock) {
                 if (closed.get() || seekGeneration != expectedSeekGen || tier != 3 || usbRaf == null) {
                     if (activeChunkBuf === completeData) clearActiveChunkLocked()
@@ -985,7 +984,6 @@ object AdaptiveCacheProxy {
                     lastReadOffset = offset
                     if (chunkIdx >= 4) playbackStarted = true
 
-                    // 1. 优先命中已完整缓存的 RAM / USB 块
                     if (tier == 3 && usbRaf != null) {
                         val s = usbChunkToSlot[chunkIdx]
                         if (s != null) {
@@ -1000,7 +998,6 @@ object AdaptiveCacheProxy {
                         ramHit = ramChunks[chunkIdx]
                     }
 
-                    // 2. 若未入库，检查正在下载中的活跃块（32KB 渐进直出）
                     if (ramHit == null && pinnedUsbSlot < 0 &&
                         activeChunkIdx == chunkIdx &&
                         activeChunkBuf != null &&
@@ -1010,7 +1007,6 @@ object AdaptiveCacheProxy {
                         activeAvail = activeChunkFilled - inChunkOff
                     }
 
-                    // 3. 命中则推进游标；未命中则统一经 scheduleTargetPositionLocked 调度并抢占
                     if (ramHit != null || pinnedUsbSlot >= 0 || activeBufHit != null) {
                         if (readChunkCursor != chunkIdx) {
                             readChunkCursor = chunkIdx
@@ -1079,35 +1075,29 @@ object AdaptiveCacheProxy {
                 if (now - lastUpgradeTimeMs < 15_000) return
 
                 if (tier == 1) {
-                    val rt = Runtime.getRuntime()
-                    val maxHeap = rt.maxMemory()
-                    val used = rt.totalMemory() - rt.freeMemory()
-                    val avail = (maxHeap - used).coerceAtLeast(0L)
-                    val currentBytes = maxChunks.toLong() * CHUNK_SIZE
-                    val hardCap = (maxHeap * 50 / 100).coerceAtMost(128L * 1024 * 1024)
-                    val targetBytes = (currentBytes + avail * 35 / 100).coerceAtMost(hardCap)
-                    val newChunks = (targetBytes / CHUNK_SIZE).toInt().coerceAtLeast(maxChunks)
-
                     tier = 2
                     lastUpgradeTimeMs = now
-                    if (newChunks > maxChunks + 4) {
-                        maxChunks = newChunks
-                        val mb = (newChunks.toLong() * CHUNK_SIZE) / (1024 * 1024)
-                        emitAlert("检测到网络卡顿，纯内存缓存已安全扩容至 ${mb}MB")
+                    if (tier2Chunks > maxChunks + 2) {
+                        maxChunks = tier2Chunks
+                        emitAlert("检测到网络卡顿，纯内存缓存已扩容至 ${tier2TargetMb}MB")
                         lock.notifyAll()
-                    } else {
+                    } else if (tier3TargetMb > 0) {
                         val usbDir = resolveWritableUsbDir()
                         if (usbDir != null && switchToUsbTierLocked(usbDir)) {
-                            emitAlert("设备内存较小，已自动启用外接 U 盘 300MB 缓存")
+                            emitAlert("已自动启用外接 U 盘 ${usbSlotCount / 2}MB 缓存")
                             lock.notifyAll()
                         }
                     }
                 } else if (tier == 2) {
                     lastUpgradeTimeMs = now
+                    if (tier3TargetMb <= 0) {
+                        emitAlert("网络持续波动，当前已关闭外接 U 盘缓存，维持纯内存缓存")
+                        return
+                    }
                     val usbDir = resolveWritableUsbDir()
                     if (usbDir != null) {
                         if (switchToUsbTierLocked(usbDir)) {
-                            emitAlert("网络持续波动，已切换至外接 U 盘 300MB 缓存（保护内置闪存）")
+                            emitAlert("网络持续波动，已切换至外接 U 盘 ${usbSlotCount / 2}MB 缓存（保护内置闪存）")
                             lock.notifyAll()
                         }
                     } else {
@@ -1126,7 +1116,12 @@ object AdaptiveCacheProxy {
         }
 
         private fun switchToUsbTierLocked(usbRoot: File): Boolean {
-            if (pinnedUsbSlots.isNotEmpty()) return false
+            if (pinnedUsbSlots.isNotEmpty() || tier3TargetMb <= 0) return false
+            val availMb = CacheConfigHelper.availableSpaceMb(usbRoot)
+            val usableMb = minOf(tier3TargetMb, (availMb - 48).coerceAtLeast(0))
+            if (usableMb < 32) return false
+            val targetSlots = usableMb * 2
+
             return try {
                 val cacheFolder = File(usbRoot, ".shellplayer_cache")
                 if (!cacheFolder.exists()) cacheFolder.mkdirs()
@@ -1136,7 +1131,7 @@ object AdaptiveCacheProxy {
                     usbFile = f
                     usbRaf = raf
                 }
-                usbSlotCount = 600 // 300MB
+                usbSlotCount = targetSlots
                 nextFreeSlot = 0
                 freeUsbSlots.clear()
                 pinnedUsbSlots.clear()
