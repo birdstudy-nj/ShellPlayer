@@ -647,7 +647,12 @@ object AdaptiveCacheProxy {
                             evictRamIfNeededLocked()
                             if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                         }
-                        emitAlert("内存占用过高，已自动安全缩减纯内存缓存至 ${maxChunks / 2}MB")
+                        emitAlert(
+                            I18n.t(
+                                "内存占用过高，已自动安全缩减纯内存缓存至 ${maxChunks / 2}MB",
+                                "High memory usage; RAM cache auto-reduced to ${maxChunks / 2}MB"
+                            )
+                        )
                         try { Thread.sleep(200) } catch (_: InterruptedException) { break }
                         continue
                     }
@@ -788,7 +793,7 @@ object AdaptiveCacheProxy {
 
                         consecutiveErrors++
                         if (consecutiveErrors == 1) {
-                            emitAlert("网络波动，后台正在自动重连...")
+                            emitAlert(I18n.t("网络波动，后台正在自动重连...", "Network jitter, reconnecting in background..."))
                         }
                         val backoffMs = (consecutiveErrors * 600L).coerceAtMost(3000L)
                         synchronized(lock) {
@@ -1079,29 +1084,54 @@ object AdaptiveCacheProxy {
                     lastUpgradeTimeMs = now
                     if (tier2Chunks > maxChunks + 2) {
                         maxChunks = tier2Chunks
-                        emitAlert("检测到网络卡顿，纯内存缓存已扩容至 ${tier2TargetMb}MB")
+                        emitAlert(
+                            I18n.t(
+                                "检测到网络卡顿，纯内存缓存已扩容至 ${tier2TargetMb}MB",
+                                "Network stall detected; RAM cache expanded to ${tier2TargetMb}MB"
+                            )
+                        )
                         lock.notifyAll()
                     } else if (tier3TargetMb > 0) {
                         val usbDir = resolveWritableUsbDir()
                         if (usbDir != null && switchToUsbTierLocked(usbDir)) {
-                            emitAlert("已自动启用外接 U 盘 ${usbSlotCount / 2}MB 缓存")
+                            emitAlert(
+                                I18n.t(
+                                    "已自动启用外接 U 盘 ${usbSlotCount / 2}MB 缓存",
+                                    "Switched to ${usbSlotCount / 2}MB external USB cache"
+                                )
+                            )
                             lock.notifyAll()
                         }
                     }
                 } else if (tier == 2) {
                     lastUpgradeTimeMs = now
                     if (tier3TargetMb <= 0) {
-                        emitAlert("网络持续波动，当前已关闭外接 U 盘缓存，维持纯内存缓存")
+                        emitAlert(
+                            I18n.t(
+                                "网络持续波动，当前已关闭外接 U 盘缓存，维持纯内存缓存",
+                                "Network unstable; USB cache disabled, staying on RAM cache"
+                            )
+                        )
                         return
                     }
                     val usbDir = resolveWritableUsbDir()
                     if (usbDir != null) {
                         if (switchToUsbTierLocked(usbDir)) {
-                            emitAlert("网络持续波动，已切换至外接 U 盘 ${usbSlotCount / 2}MB 缓存（保护内置闪存）")
+                            emitAlert(
+                                I18n.t(
+                                    "网络持续波动，已切换至外接 U 盘 ${usbSlotCount / 2}MB 缓存（保护内置闪存）",
+                                    "Switched to ${usbSlotCount / 2}MB USB cache (internal flash protected)"
+                                )
+                            )
                             lock.notifyAll()
                         }
                     } else {
-                        emitAlert("网络持续波动，但未插可写外接 U 盘；为保护电视寿命维持纯内存缓存")
+                        emitAlert(
+                            I18n.t(
+                                "网络持续波动，但未插可写外接 U 盘；为保护电视寿命维持纯内存缓存",
+                                "Network unstable; no writable USB found, staying on RAM cache"
+                            )
+                        )
                     }
                 }
             }
@@ -1193,9 +1223,9 @@ object AdaptiveCacheProxy {
                 val maxBytes = maxChunks.toLong() * CHUNK_SIZE
                 val bufferedPos = (readChunkCursor * CHUNK_SIZE + forwardBytes).coerceAtMost(totalLength)
                 val label = when (tier) {
-                    1 -> "T1 纯内存"
-                    2 -> "T2 扩容内存"
-                    else -> "T3 外接U盘"
+                    1 -> I18n.t("T1 纯内存", "T1 RAM")
+                    2 -> I18n.t("T2 扩容内存", "T2 Expanded")
+                    else -> I18n.t("T3 外接U盘", "T3 USB")
                 }
                 CacheStats(
                     tier = tier,
