@@ -28,6 +28,7 @@ object UiKit {
     val ACCENT_BLUE = Color.parseColor("#2979FF")
     val ACCENT_GREEN = Color.parseColor("#2E7D32")
     val ACCENT_ORANGE = Color.parseColor("#FB8C00")
+    val ACCENT_WARN = Color.parseColor("#FF7043")
     val TEXT_PRIMARY = Color.parseColor("#F5F7FA")
     val TEXT_SECONDARY = Color.parseColor("#9AA4B2")
     val TEXT_MUTED = Color.parseColor("#6B7280")
@@ -44,6 +45,28 @@ object UiKit {
         }
     }
 
+    fun dialogTitleView(context: Context, title: String): View {
+        val bar = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(BG_SURFACE)
+        }
+        bar.addView(TextView(context).apply {
+            text = title
+            textSize = 19f
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(TEXT_PRIMARY)
+            setPadding(dp(context, 22), dp(context, 15), dp(context, 22), dp(context, 15))
+        })
+        bar.addView(View(context).apply {
+            setBackgroundColor(BORDER_NORMAL)
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(context, 1).coerceAtLeast(1)
+            )
+        })
+        return bar
+    }
+    
     fun roundedBg(
         context: Context,
         fillColor: Int,
