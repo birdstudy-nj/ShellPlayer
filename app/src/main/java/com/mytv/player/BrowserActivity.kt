@@ -543,7 +543,7 @@ class BrowserActivity : Activity() {
 
         val scoreParts = mutableListOf<String>()
         if (info.year.isNotBlank()) scoreParts.add(info.year)
-        if (info.rating > 0.0) scoreParts.add(String.format(Locale.US, "★ %.1f", info.rating))
+        if (info.rating > 0.0) scoreParts.add(String.format(Locale.US, "评分 %.1f", info.rating))
         tmdbScoreView.text = scoreParts.joinToString("  ·  ").ifBlank { "电影" }
 
         tmdbOverviewView.text = info.overview.ifBlank { "暂无中文简介。" }
