@@ -103,7 +103,12 @@ object MediaSourceFactory {
             SourceType.WEBDAV -> WebDavMediaSource.testConnection(shortcut)
             SourceType.LOCAL -> {
                 val ok = File(shortcut.path).let { it.exists() && it.canRead() }
-                SourceTestResult(ok, null, if (ok) "本地目录可访问" else "目录不存在或无权限")
+                SourceTestResult(
+                    ok,
+                    null,
+                    if (ok) I18n.t("本地目录可访问", "Local folder accessible")
+                    else I18n.t("目录不存在或无权限", "Folder not found or no permission")
+                )
             }
         }
     }
@@ -238,6 +243,8 @@ object StorageHelper {
 
     fun detectStorageRoots(context: Context): List<StorageRoot> {
         val map = linkedMapOf<String, StorageRoot>()
+        val internalLabel = I18n.t("电视内置存储", "Internal Storage")
+        val usbLabel = I18n.t("外接U盘", "USB Drive")
 
         fun addDir(dir: File?, labelPrefix: String, isUsb: Boolean) {
             if (dir == null || !dir.exists() || !dir.isDirectory || !dir.canRead()) return
@@ -253,7 +260,7 @@ object StorageHelper {
             map[canonical] = StorageRoot(label, canonical, actualUsb)
         }
 
-        addDir(Environment.getExternalStorageDirectory(), "电视内置存储", false)
+        addDir(Environment.getExternalStorageDirectory(), internalLabel, false)
 
         context.getExternalFilesDirs(null)?.forEach { appDir ->
             val p = appDir?.absolutePath ?: return@forEach
@@ -261,13 +268,13 @@ object StorageHelper {
             if (idx > 0) {
                 val root = File(p.substring(0, idx))
                 val c = try { root.canonicalPath } catch (_: Exception) { root.absolutePath }
-                if (!isInternalPath(c)) addDir(root, "外接U盘", true)
+                if (!isInternalPath(c)) addDir(root, usbLabel, true)
             }
         }
 
         File("/storage").listFiles()?.forEach { dir ->
             if (dir.isDirectory && dir.name != "self" && dir.name != "emulated") {
-                addDir(dir, "外接U盘", true)
+                addDir(dir, usbLabel, true)
             }
         }
 
@@ -276,16 +283,16 @@ object StorageHelper {
             if (baseDir.exists() && baseDir.isDirectory) {
                 val subs = baseDir.listFiles()?.filter { it.isDirectory && it.canRead() }.orEmpty()
                 if (subs.isEmpty()) {
-                    addDir(baseDir, "外接U盘", true)
+                    addDir(baseDir, usbLabel, true)
                 } else {
-                    subs.forEach { sub -> addDir(sub, "外接U盘", true) }
+                    subs.forEach { sub -> addDir(sub, usbLabel, true) }
                 }
             }
         }
         File("/mnt").listFiles()?.forEach { dir ->
             val lower = dir.name.lowercase(Locale.ROOT)
             if (dir.isDirectory && (lower.startsWith("usb") || lower.startsWith("udisk"))) {
-                addDir(dir, "外接U盘", true)
+                addDir(dir, usbLabel, true)
             }
         }
 
@@ -361,7 +368,9 @@ class LocalMediaSource : MediaSource {
     override fun listDirectory(path: String): List<MediaEntry> {
         val dir = File(path)
         if (!dir.exists() || !dir.isDirectory || !dir.canRead()) {
-            throw IllegalStateException("目录不可读或外接 U 盘未连接：$path")
+            throw IllegalStateException(
+                I18n.t("目录不可读或外接 U 盘未连接：$path", "Folder unreadable or USB not connected: $path")
+            )
         }
         val files = dir.listFiles() ?: return emptyList()
         val subtitleBases = files
@@ -524,7 +533,7 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                 if (isNetworkUnreachable(e)) throw e
             }
         }
-        throw lastError ?: IllegalStateException("SMB 连接失败")
+        throw lastError ?: IllegalStateException(I18n.t("SMB 连接失败", "SMB connection failed"))
     }
 
     override fun listDirectory(path: String): List<MediaEntry> {
@@ -675,7 +684,11 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
 
         fun testConnection(config: ShortcutItem): SourceTestResult {
             if (config.host.isBlank()) {
-                return SourceTestResult(false, null, "请填写服务器 IP 或主机名")
+                return SourceTestResult(
+                    false,
+                    null,
+                    I18n.t("请填写服务器 IP 或主机名", "Please enter server IP or host")
+                )
             }
             val tryOrder = listOf(SmbDialect.SMB3, SmbDialect.SMB2, SmbDialect.SMB1)
             val errors = mutableListOf<String>()
@@ -691,19 +704,40 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                     return SourceTestResult(
                         success = true,
                         negotiatedDialect = dialect,
-                        message = "连接成功 · 已自动探测为 ${dialect.label}（共 ${entries.size} 项）",
+                        message = I18n.t(
+                            "连接成功 · 已自动探测为 ${dialect.label}（共 ${entries.size} 项）",
+                            "Connected · ${dialect.label} (${entries.size} items)"
+                        ),
                         shares = shares
                     )
                 } catch (e: SmbAuthException) {
-                    return SourceTestResult(false, null, "认证失败：账号或密码不正确")
+                    return SourceTestResult(
+                        false,
+                        null,
+                        I18n.t("认证失败：账号或密码不正确", "Auth failed: invalid username or password")
+                    )
                 } catch (e: Exception) {
                     if (isNetworkUnreachable(e)) {
-                        return SourceTestResult(false, null, "网络不通或端口超时：请检查 IP、端口或 VPN 是否在线")
+                        return SourceTestResult(
+                            false,
+                            null,
+                            I18n.t(
+                                "网络不通或端口超时：请检查 IP、端口或网络状态",
+                                "Network unreachable or timeout: check IP, port or network"
+                            )
+                        )
                     }
                     errors.add("${dialect.name}: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-            return SourceTestResult(false, null, "SMB 3.0/2.0/1.0 均探测失败：${errors.lastOrNull() ?: "未知错误"}")
+            return SourceTestResult(
+                false,
+                null,
+                I18n.t(
+                    "SMB 3.0/2.0/1.0 均探测失败：${errors.lastOrNull() ?: "未知错误"}",
+                    "SMB 3.0/2.0/1.0 all failed: ${errors.lastOrNull() ?: "Unknown error"}"
+                )
+            )
         }
     }
 }
@@ -723,14 +757,18 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         ftp.connect(config.host.trim(), p)
         if (!FTPReply.isPositiveCompletion(ftp.replyCode)) {
             ftp.disconnect()
-            throw IOException("FTP 服务器拒绝连接 (${ftp.replyCode})")
+            throw IOException(
+                I18n.t("FTP 服务器拒绝连接 (${ftp.replyCode})", "FTP server refused connection (${ftp.replyCode})")
+            )
         }
         ftp.soTimeout = 15000
         val user = config.username.ifBlank { "anonymous" }
         val pass = if (config.username.isBlank()) "anonymous@" else config.password
         if (!ftp.login(user, pass)) {
             ftp.disconnect()
-            throw IOException("FTP 登录认证失败：请检查用户名或密码")
+            throw IOException(
+                I18n.t("FTP 登录认证失败：请检查用户名或密码", "FTP login failed: check username or password")
+            )
         }
         ftp.enterLocalPassiveMode()
         ftp.setFileType(FTP.BINARY_FILE_TYPE)
@@ -817,7 +855,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
 
     private fun listRawInCurrentEncoding(ftp: FTPClient, dir: String): Array<FTPFile> {
         if (!changeDirectorySafely(ftp, dir)) {
-            throw IOException("无法进入 FTP 目录：$dir")
+            throw IOException(I18n.t("无法进入 FTP 目录：$dir", "Cannot enter FTP folder: $dir"))
         }
         return listInCurrentDir(ftp)
     }
@@ -996,7 +1034,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
-        // 代理已掌握精确长度时直接跳过额外 SIZE 建连往返，大幅加速 VPN 下 Seek 重连
+        // 代理已掌握精确长度时直接跳过额外 SIZE 建连往返，大幅加速 Seek 重连
         val totalLen = if (knownLength > 0L) knownLength else getFileLength(path)
         return object : RandomAccessStream {
             private val stateLock = Any()
@@ -1020,7 +1058,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     if (existing != null && streamPos == cursor) return existing
                 }
                 closeStreamOnly(async = false)
-                var lastErr = "无法打开文件流"
+                var lastErr = I18n.t("无法打开文件流", "Unable to open file stream")
                 for (enc in encodingTryOrder(path)) {
                     if (aborted) throw IOException("FTP stream aborted")
                     val ftp = openClient(enc)
@@ -1050,7 +1088,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                     lastErr = ftp.replyString?.trim() ?: lastErr
                     closeQuietly(ftp)
                 }
-                throw IOException("FTP 打开视频流失败：$lastErr")
+                throw IOException(I18n.t("FTP 打开视频流失败：$lastErr", "FTP open stream failed: $lastErr"))
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -1096,7 +1134,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
-        var lastErr = "无法读取 FTP 文件"
+        var lastErr = I18n.t("无法读取 FTP 文件", "Unable to read FTP file")
         for (enc in encodingTryOrder(path)) {
             val ftp = openClient(enc)
             try {
@@ -1121,7 +1159,7 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
                 closeQuietly(ftp)
             }
         }
-        throw IOException("无法读取 FTP 文件：$lastErr")
+        throw IOException(I18n.t("无法读取 FTP 文件：$lastErr", "Unable to read FTP file: $lastErr"))
     }
 
     companion object {
@@ -1137,16 +1175,34 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
 
         fun testConnection(config: ShortcutItem): SourceTestResult {
             if (config.host.isBlank()) {
-                return SourceTestResult(false, null, "请填写 FTP 服务器 IP 或主机名")
+                return SourceTestResult(
+                    false,
+                    null,
+                    I18n.t("请填写 FTP 服务器 IP 或主机名", "Please enter FTP server IP or host")
+                )
             }
             return try {
                 val key = "${config.host.trim()}:${if (config.port > 0) config.port else 21}"
                 encodingCache.remove(key)
                 val entries = FtpMediaSource(config).listDirectory(config.path)
-                val encLabel = encodingCache[key] ?: "UTF-8/自动"
-                SourceTestResult(true, null, "FTP 连接成功 · 编码 $encLabel（共 ${entries.size} 项）")
+                val encLabel = encodingCache[key] ?: I18n.t("UTF-8/自动", "UTF-8/Auto")
+                SourceTestResult(
+                    true,
+                    null,
+                    I18n.t(
+                        "FTP 连接成功 · 编码 $encLabel（共 ${entries.size} 项）",
+                        "FTP connected · Encoding $encLabel (${entries.size} items)"
+                    )
+                )
             } catch (e: Exception) {
-                SourceTestResult(false, null, "FTP 连接失败：${e.message ?: e.javaClass.simpleName}")
+                SourceTestResult(
+                    false,
+                    null,
+                    I18n.t(
+                        "FTP 连接失败：${e.message ?: e.javaClass.simpleName}",
+                        "FTP connection failed: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                )
             }
         }
     }
@@ -1203,11 +1259,15 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
         val xmlText = sharedClient.newCall(req).execute().use { resp ->
             val code = resp.code()
             when (code) {
-                401, 403 -> throw IOException("WebDAV 认证失败 ($code)：请检查账号密码")
-                404 -> throw IOException("WebDAV 目录不存在 (404)")
+                401, 403 -> throw IOException(
+                    I18n.t("WebDAV 认证失败 ($code)：请检查账号密码", "WebDAV auth failed ($code): check credentials")
+                )
+                404 -> throw IOException(
+                    I18n.t("WebDAV 目录不存在 (404)", "WebDAV folder not found (404)")
+                )
             }
             if (code !in 200..299) {
-                throw IOException("WebDAV 请求失败 (HTTP $code)")
+                throw IOException(I18n.t("WebDAV 请求失败 (HTTP $code)", "WebDAV request failed (HTTP $code)"))
             }
             resp.body()?.string() ?: ""
         }
@@ -1395,11 +1455,11 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
                 val code = resp.code()
                 if (!resp.isSuccessful && code != 206) {
                     resp.close()
-                    throw IOException("WebDAV 读取流失败 (HTTP $code)")
+                    throw IOException(I18n.t("WebDAV 读取流失败 (HTTP $code)", "WebDAV stream failed (HTTP $code)"))
                 }
                 val body = resp.body() ?: run {
                     resp.close()
-                    throw IOException("WebDAV 响应体为空")
+                    throw IOException(I18n.t("WebDAV 响应体为空", "Empty WebDAV response"))
                 }
                 val stream = body.byteStream()
                 val killed: Boolean
@@ -1483,7 +1543,9 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
     override fun readSmallFile(path: String, maxBytes: Int): ByteArray {
         val req = reqBuilder(buildUrl(path, false)).get().build()
         sharedClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("WebDAV 下载失败 (HTTP ${resp.code()})")
+            if (!resp.isSuccessful) {
+                throw IOException(I18n.t("WebDAV 下载失败 (HTTP ${resp.code()})", "WebDAV download failed (HTTP ${resp.code()})"))
+            }
             val stream = resp.body()?.byteStream() ?: return ByteArray(0)
             val baos = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
@@ -1553,13 +1615,31 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
 
         fun testConnection(config: ShortcutItem): SourceTestResult {
             if (config.host.isBlank()) {
-                return SourceTestResult(false, null, "请填写 WebDAV 服务地址（如 http://192.168.1.9:5244/dav）")
+                return SourceTestResult(
+                    false,
+                    null,
+                    I18n.t(
+                        "请填写 WebDAV 服务地址（如 http://192.168.1.9:5244/dav）",
+                        "Please enter WebDAV URL (e.g. http://192.168.1.9:5244/dav)"
+                    )
+                )
             }
             return try {
                 val entries = WebDavMediaSource(config).listDirectory(config.path)
-                SourceTestResult(true, null, "WebDAV 连接成功（共 ${entries.size} 项）")
+                SourceTestResult(
+                    true,
+                    null,
+                    I18n.t("WebDAV 连接成功（共 ${entries.size} 项）", "WebDAV connected (${entries.size} items)")
+                )
             } catch (e: Exception) {
-                SourceTestResult(false, null, "WebDAV 连接失败：${e.message ?: e.javaClass.simpleName}")
+                SourceTestResult(
+                    false,
+                    null,
+                    I18n.t(
+                        "WebDAV 连接失败：${e.message ?: e.javaClass.simpleName}",
+                        "WebDAV connection failed: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                )
             }
         }
     }
