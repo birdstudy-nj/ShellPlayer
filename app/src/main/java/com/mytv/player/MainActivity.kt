@@ -33,6 +33,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import org.json.JSONObject
 
 class MainActivity : Activity() {
 
@@ -121,7 +122,7 @@ class MainActivity : Activity() {
 
         recentSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 16))
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 28))
             visibility = View.GONE
         }
         recentSection.addView(TextView(this).apply {
@@ -219,6 +220,40 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun resolveRecentFolderName(rec: PlaybackRecord): String {
+        val sc = if (rec.shortcutJson.isNotBlank()) {
+            try { ShortcutItem.fromJson(JSONObject(rec.shortcutJson)) } catch (_: Exception) { null }
+        } else null
+
+        if (sc?.type == SourceType.LOCAL || rec.videoKey.startsWith("local:")) {
+            val parentFile = File(rec.filePath).parentFile
+            val parentPath = parentFile?.absolutePath?.trimEnd('/') ?: ""
+            val scPath = sc?.path?.trimEnd('/') ?: ""
+            if (sc != null && parentPath == scPath && sc.name.isNotBlank()) {
+                return sc.name
+            }
+            return parentFile?.name?.takeIf { it.isNotBlank() }
+                ?: sc?.name?.takeIf { it.isNotBlank() }
+                ?: I18n.t("本地目录", "Local Folder")
+        }
+
+        val cleanPath = rec.filePath.trim('/')
+        val slash = cleanPath.lastIndexOf('/')
+        val parentRel = if (slash > 0) cleanPath.substring(0, slash) else ""
+        val scRel = sc?.path?.trim('/') ?: ""
+
+        if (sc != null && parentRel == scRel && sc.name.isNotBlank()) {
+            return sc.name
+        }
+        if (parentRel.isNotBlank()) {
+            return parentRel.substringAfterLast('/')
+        }
+        return sc?.name?.takeIf { it.isNotBlank() }
+            ?: sc?.share?.takeIf { it.isNotBlank() }
+            ?: sc?.host?.takeIf { it.isNotBlank() }
+            ?: I18n.t("网络目录", "Network Folder")
+    }
+
     private fun refreshRecent() {
         val recent = AppStore.getRecentRecords(this, 4)
         recentRow.removeAllViews()
@@ -227,6 +262,9 @@ class MainActivity : Activity() {
             return
         }
         recentSection.visibility = View.VISIBLE
+
+        val folderIcon = UiKit.createFolderIcon(this, 13)
+        val iconPx = UiKit.dp(this, 13)
 
         recent.forEachIndexed { idx, rec ->
             val card = LinearLayout(this).apply {
@@ -252,6 +290,29 @@ class MainActivity : Activity() {
                 }
             }
 
+            // 第 1 行：直接父文件夹名
+            val folderRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 4))
+            }
+            folderRow.addView(ImageView(this).apply {
+                setImageDrawable(folderIcon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                    rightMargin = UiKit.dp(this@MainActivity, 5)
+                }
+            })
+            folderRow.addView(TextView(this).apply {
+                text = resolveRecentFolderName(rec)
+                textSize = 12f
+                setTextColor(Color.parseColor("#90CAF9"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            card.addView(folderRow)
+
+            // 第 2 行：影片名
             card.addView(TextView(this).apply {
                 text = rec.fileName
                 textSize = 14f
@@ -260,6 +321,7 @@ class MainActivity : Activity() {
                 ellipsize = TextUtils.TruncateAt.END
             })
 
+            // 第 3 行：播放时间与进度条
             val timeText = if (rec.durationMs > 0) {
                 "${MediaFormats.formatDuration(rec.positionMs)} / ${MediaFormats.formatDuration(rec.durationMs)}"
             } else {
