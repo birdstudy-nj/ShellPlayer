@@ -23,7 +23,6 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -69,7 +68,6 @@ class MainActivity : Activity() {
             )
         }
 
-        // 顶栏
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -113,7 +111,6 @@ class MainActivity : Activity() {
         addTopBtn("设置") { showSettingsDialog() }
         root.addView(topBar)
 
-        // 最近观看窄栏
         recentSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 14))
@@ -135,7 +132,6 @@ class MainActivity : Activity() {
         recentSection.addView(recentRow)
         root.addView(recentSection)
 
-        // 快捷文件夹区
         root.addView(TextView(this).apply {
             text = "我的快捷文件夹"
             textSize = 17f
@@ -296,7 +292,7 @@ class MainActivity : Activity() {
 
     private fun showRecentMenu(rec: PlaybackRecord) {
         val items = arrayOf("立即续播", "删除此条记录", "清空全部最近观看")
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle(rec.fileName)
             .setItems(items) { _, which ->
                 when (which) {
@@ -444,7 +440,7 @@ class MainActivity : Activity() {
             options.add(1, "测试 ${item.type.displayName} 连接")
             options.add(2, "编辑服务器配置")
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle(item.name)
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
@@ -484,7 +480,7 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 8))
             addView(input)
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle("重命名")
             .setView(box)
             .setPositiveButton("确定") { _, _ ->
@@ -499,15 +495,75 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 统一网络源连接弹窗：支持 SMB（自动探测3.0/2.0/1.0）、FTP 与 WebDAV，测试通过直接进入目录浏览
+     * 暗黑单选弹窗（替代系统白底 Spinner 下拉框）
+     */
+    private fun showDarkOptionPicker(
+        title: String,
+        options: List<String>,
+        selectedIdx: Int,
+        onPicked: (Int) -> Unit
+    ) {
+        val checkIcon = UiKit.createCheckIcon(this, 15)
+        val iconPx = UiKit.dp(this, 16)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiKit.BG_SURFACE)
+            setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 10))
+        }
+
+        val listView = ListView(this).apply {
+            divider = null
+            selector = UiKit.listSelectorBg(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        container.addView(listView)
+
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
+            .setTitle(title)
+            .setView(container)
+            .create()
+
+        listView.adapter = object : ArrayAdapter<String>(this, 0, options) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val isSel = position == selectedIdx
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(UiKit.dp(context, 12), UiKit.dp(context, 12), UiKit.dp(context, 12), UiKit.dp(context, 12))
+                }
+                row.addView(ImageView(context).apply {
+                    setImageDrawable(checkIcon)
+                    visibility = if (isSel) View.VISIBLE else View.INVISIBLE
+                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                        rightMargin = UiKit.dp(context, 10)
+                    }
+                })
+                row.addView(TextView(context).apply {
+                    text = getItem(position)
+                    textSize = 15f
+                    setTextColor(if (isSel) Color.parseColor("#80D8FF") else UiKit.TEXT_PRIMARY)
+                })
+                return row
+            }
+        }
+        listView.setOnItemClickListener { _, _, position, _ ->
+            dialog.dismiss()
+            onPicked(position)
+        }
+        dialog.show()
+    }
+
+    /**
+     * 统一网络源连接弹窗：暗黑分段按钮直接切换 SMB / FTP / WebDAV（彻底移除系统白底 Spinner）
      */
     private fun showAddRemoteDialog(editing: ShortcutItem? = null) {
         val remoteTypes = listOf(SourceType.SMB, SourceType.FTP, SourceType.WEBDAV)
-        val remoteLabels = listOf(
-            "SMB 共享（自动探测 3.0 → 2.0 → 1.0）",
-            "FTP 服务器（UTF-8 / 被动模式）",
-            "WebDAV（兼容 Alist / NAS / HTTPS）"
-        )
+        val tabTitles = listOf("SMB 共享", "FTP", "WebDAV")
+        var selectedType = editing?.type ?: SourceType.SMB
 
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
@@ -516,11 +572,17 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
-        val protoSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, remoteLabels)
-            val initIdx = remoteTypes.indexOf(editing?.type ?: SourceType.SMB).coerceAtLeast(0)
-            setSelection(initIdx)
-            isEnabled = editing == null
+        val protoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 6) }
+        }
+        val protoDescView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 4))
         }
 
         val nameInput = if (editing != null) UiKit.darkEditText(this, "快捷名称", editing.name) else null
@@ -542,51 +604,92 @@ class MainActivity : Activity() {
         val statusView = TextView(this).apply {
             textSize = 13f
             setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 12))
+            setPadding(0, UiKit.dp(this@MainActivity, 8), 0, UiKit.dp(this@MainActivity, 12))
         }
 
+        val tabButtons = mutableListOf<LinearLayout>()
+        val tabTextViews = mutableListOf<TextView>()
+        val tabCheckViews = mutableListOf<ImageView>()
+        val checkDrawable = UiKit.createCheckIcon(this, 13, Color.parseColor("#80D8FF"))
+        val checkPx = UiKit.dp(this, 13)
+
         fun applyProtoUi(type: SourceType, resetPort: Boolean) {
+            selectedType = type
+            remoteTypes.forEachIndexed { idx, t ->
+                val active = t == type
+                tabButtons[idx].background = UiKit.segmentedOptionBg(this, active)
+                tabTextViews[idx].setTextColor(if (active) Color.WHITE else UiKit.TEXT_SECONDARY)
+                tabCheckViews[idx].visibility = if (active) View.VISIBLE else View.GONE
+            }
             when (type) {
                 SourceType.SMB -> {
+                    protoDescView.text = "自动探测 SMB 3.0 → 2.0 → 1.0，局域网与 VPN 推荐首选"
                     hostLabel.text = "服务器 IP / 主机名 *"
                     hostInput.hint = "例如 192.168.1.9"
                     portLabel.visibility = View.VISIBLE
                     portInput.visibility = View.VISIBLE
                     if (resetPort) portInput.setText("445")
-                    statusView.text = "自动探测 SMB 3.0 → 2.0 → 1.0；测试成功后直接进入浏览，进入目标目录再点【保存并钉到首页】。"
+                    statusView.text = "测试成功后直接进入浏览，进入目标目录再点【保存并钉到首页】。"
                 }
                 SourceType.FTP -> {
+                    protoDescView.text = "支持 64 位大文件 FTP，自动探测 UTF-8 / GB18030 中文编码"
                     hostLabel.text = "FTP 服务器 IP / 主机名 *"
                     hostInput.hint = "例如 192.168.1.9"
                     portLabel.visibility = View.VISIBLE
                     portInput.visibility = View.VISIBLE
                     if (resetPort) portInput.setText("21")
-                    statusView.text = "默认 UTF-8 与被动模式；测试成功后直接进入目录浏览。"
+                    statusView.text = "被动模式直连；测试成功后直接进入目录浏览。"
                 }
                 SourceType.WEBDAV -> {
+                    protoDescView.text = "兼容 Alist / 群晖 / 飞牛，支持 HTTP 与自签名 HTTPS"
                     hostLabel.text = "WebDAV 完整服务地址 *"
                     hostInput.hint = "例如 http://192.168.1.9:5244/dav"
                     portLabel.visibility = View.GONE
                     portInput.visibility = View.GONE
-                    statusView.text = "支持 HTTP 与自签名 HTTPS（兼容 Alist / 群晖 / 飞牛）；测试成功后直接进入目录浏览。"
+                    statusView.text = "测试成功后直接进入目录浏览，支持原生 Range 快进。"
                 }
                 SourceType.LOCAL -> Unit
             }
         }
 
-        var spinnerInitialized = false
-        protoSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val chosen = remoteTypes[position]
-                applyProtoUi(chosen, resetPort = spinnerInitialized && editing == null)
-                spinnerInitialized = true
+        remoteTypes.forEachIndexed { idx, type ->
+            val tab = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isFocusable = editing == null
+                isClickable = editing == null
+                alpha = if (editing != null && editing.type != type) 0.45f else 1.0f
+                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 10))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) leftMargin = UiKit.dp(this@MainActivity, 8)
+                }
+                setOnClickListener {
+                    if (editing == null && selectedType != type) {
+                        applyProtoUi(type, resetPort = true)
+                    }
+                }
             }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            val checkIv = ImageView(this).apply {
+                setImageDrawable(checkDrawable)
+                layoutParams = LinearLayout.LayoutParams(checkPx, checkPx).apply {
+                    rightMargin = UiKit.dp(this@MainActivity, 6)
+                }
+            }
+            val tv = TextView(this).apply {
+                text = tabTitles[idx]
+                textSize = 14f
+                isSingleLine = true
+            }
+            tab.addView(checkIv)
+            tab.addView(tv)
+            tabButtons.add(tab)
+            tabTextViews.add(tv)
+            tabCheckViews.add(checkIv)
+            protoRow.addView(tab)
         }
-        applyProtoUi(editing?.type ?: SourceType.SMB, resetPort = false)
+        applyProtoUi(selectedType, resetPort = false)
 
         fun buildDraft(negotiated: String = editing?.negotiatedDialect ?: ""): ShortcutItem {
-            val selectedType = editing?.type ?: remoteTypes[protoSpinner.selectedItemPosition]
             val rawHost = hostInput.text.toString().trim()
             val finalHost = if (selectedType == SourceType.WEBDAV) {
                 WebDavMediaSource.normalizeBaseUrl(rawHost)
@@ -620,7 +723,8 @@ class MainActivity : Activity() {
         }
 
         container.addView(UiKit.fieldLabel(this, "协议类型"))
-        container.addView(protoSpinner)
+        container.addView(protoRow)
+        container.addView(protoDescView)
         if (nameInput != null) {
             container.addView(UiKit.fieldLabel(this, "快捷名称"))
             container.addView(nameInput)
@@ -635,7 +739,7 @@ class MainActivity : Activity() {
         container.addView(passInput)
         container.addView(statusView)
 
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle(if (editing == null) "连接网络服务器" else "编辑 ${editing.type.displayName} 配置")
             .setView(scroll.apply { addView(container) })
             .create()
@@ -739,7 +843,7 @@ class MainActivity : Activity() {
         }
         container.addView(listView)
 
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle("添加本地 / U 盘文件夹")
             .setView(container)
             .create()
@@ -877,7 +981,7 @@ class MainActivity : Activity() {
             setTextColor(UiKit.TEXT_SECONDARY)
         })
 
-        qrDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        qrDialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle("手机扫码配置")
             .setView(box)
             .setPositiveButton("完成并关闭") { d, _ -> d.dismiss() }
@@ -898,6 +1002,7 @@ class MainActivity : Activity() {
         writableUsbs.forEach { dir ->
             usbOptions.add("指定外接盘：${dir.absolutePath}" to dir.absolutePath)
         }
+        var selectedUsbIdx = usbOptions.indexOfFirst { it.second == settings.usbCachePath }.coerceAtLeast(0)
 
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
@@ -906,14 +1011,40 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
         }
 
-        val usbSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                usbOptions.map { it.first }
-            )
-            val idx = usbOptions.indexOfFirst { it.second == settings.usbCachePath }.coerceAtLeast(0)
-            setSelection(idx)
+        // 暗黑自定义选择器（替代白底系统 Spinner）
+        val usbSelectorText = TextView(this).apply {
+            text = usbOptions[selectedUsbIdx].first
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val arrowPx = UiKit.dp(this, 12)
+        val usbSelectorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isClickable = true
+            background = UiKit.focusableCardBg(this@MainActivity, 6)
+            setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 11), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 11))
+            addView(usbSelectorText)
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(UiKit.createArrowDownIcon(this@MainActivity, 12, UiKit.TEXT_SECONDARY))
+                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                    leftMargin = UiKit.dp(this@MainActivity, 10)
+                }
+            })
+            setOnClickListener {
+                showDarkOptionPicker(
+                    title = "选择第 3 档外接 U 盘缓存路径",
+                    options = usbOptions.map { it.first },
+                    selectedIdx = selectedUsbIdx
+                ) { picked ->
+                    selectedUsbIdx = picked
+                    usbSelectorText.text = usbOptions[picked].first
+                }
+            }
         }
 
         val tmdbHint = if (hasDefaultKey) "已内置默认 Key（留空即用默认，填入则覆盖）" else "输入你自己的 TMDB API Key"
@@ -921,9 +1052,9 @@ class MainActivity : Activity() {
         val tmdbProxyInput = UiKit.darkEditText(this, "自定义反代域名（可选，如 https://api.tmdb.org）", settings.tmdbProxyHost)
 
         container.addView(UiKit.fieldLabel(this, "第 3 档 300MB 抗 VPN 缓存盘（仅允许外接 U 盘）"))
-        container.addView(usbSpinner)
+        container.addView(usbSelectorRow)
         container.addView(TextView(this).apply {
-            text = "缓存策略：默认 20MB 纯内存 → 首次卡顿自动扩容安全纯内存 → 持续卡顿才启用外接 U 盘 300MB 缓存（退出即删）。当前检测到 ${writableUsbs.size} 个可写外接盘。"
+            text = "缓存策略：默认纯内存 → 首次卡顿安全扩容内存 → 持续卡顿才启用外接 U 盘 300MB 缓存（退出即删）。当前检测到 ${writableUsbs.size} 个可写外接盘。"
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 14))
@@ -934,7 +1065,7 @@ class MainActivity : Activity() {
         container.addView(UiKit.fieldLabel(this, "TMDB 反代域名（可选）"))
         container.addView(tmdbProxyInput)
 
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setTitle("播放器设置")
             .setView(scroll.apply { addView(container) })
             .create()
@@ -951,7 +1082,7 @@ class MainActivity : Activity() {
         })
 
         btnRow.addView(UiKit.tvButton(this, "保存设置", normalColor = UiKit.ACCENT_BLUE) {
-            val selectedUsb = usbOptions[usbSpinner.selectedItemPosition].second
+            val selectedUsb = usbOptions[selectedUsbIdx].second
             AppStore.saveSettings(
                 this,
                 AppSettings(
