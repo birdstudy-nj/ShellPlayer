@@ -1,4 +1,4 @@
-name: Build Xiaomi TV Player APK
+name: Build ShellPlayer APK
 
 on:
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
           path: keystore-base64.txt
           archive: false
 
-      # ===== 模式 B：正常打包 APK（固定签名 + 注入默认 TMDB Key + 自动版本号） =====
+      # ===== 模式 B：正常打包 APK（固定签名 + 注入默认 TMDB Key + 自动递增内部版本号） =====
       - name: 拉取代码
         if: ${{ !inputs.generate_keystore }}
         uses: actions/checkout@v7
@@ -78,5 +78,5 @@ jobs:
         if: ${{ !inputs.generate_keystore }}
         uses: actions/upload-artifact@v7
         with:
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/*.apk
           archive: false
