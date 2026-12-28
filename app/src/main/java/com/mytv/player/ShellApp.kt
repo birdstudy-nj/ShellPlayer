@@ -22,6 +22,11 @@ class ShellApp : Application() {
         super.attachBaseContext(base)
         MultiDex.install(this)
     }
+
+    override fun onCreate() {
+        super.onCreate()
+        I18n.init(this)
+    }
 }
 
 /**
