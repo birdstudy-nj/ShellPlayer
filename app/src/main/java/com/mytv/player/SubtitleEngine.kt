@@ -27,7 +27,8 @@ data class SubtitleCue(
     val startMs: Long,
     val endMs: Long,
     val lines: List<SubtitleLine>,
-    val alignTop: Boolean = false
+    val alignTop: Boolean = false,
+    val isAss: Boolean = false
 )
 
 enum class SubtitleSourceKind {
@@ -358,7 +359,7 @@ object AssParser {
         if (parsedLines.isEmpty() || (POS_TAG_REGEX.containsMatchIn(rawPayload) && parsedLines.size > 6)) {
             return null
         }
-        return SubtitleCue(startMs, endMs, parsedLines, alignTop)
+        return SubtitleCue(startMs, endMs, parsedLines, alignTop, isAss = true)
     }
 
     private fun parseAssColor(raw: String): Int? {
