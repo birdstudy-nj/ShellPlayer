@@ -10,11 +10,14 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
 
-enum class SourceType(val displayName: String) {
-    LOCAL("本地 / U盘"),
-    SMB("SMB"),
-    FTP("FTP"),
-    WEBDAV("WebDAV");
+enum class SourceType(private val zhName: String, private val enName: String) {
+    LOCAL("本地 / U盘", "Local / USB"),
+    SMB("SMB", "SMB"),
+    FTP("FTP", "FTP"),
+    WEBDAV("WebDAV", "WebDAV");
+
+    val displayName: String
+        get() = I18n.t(zhName, enName)
 
     companion object {
         fun fromName(name: String?): SourceType {
@@ -23,11 +26,14 @@ enum class SourceType(val displayName: String) {
     }
 }
 
-enum class SmbDialect(val label: String) {
-    AUTO("自动探测"),
-    SMB3("SMB 3.0"),
-    SMB2("SMB 2.0"),
-    SMB1("SMB 1.0");
+enum class SmbDialect(private val zhLabel: String, private val enLabel: String) {
+    AUTO("自动探测", "Auto"),
+    SMB3("SMB 3.0", "SMB 3.0"),
+    SMB2("SMB 2.0", "SMB 2.0"),
+    SMB1("SMB 1.0", "SMB 1.0");
+
+    val label: String
+        get() = I18n.t(zhLabel, enLabel)
 
     companion object {
         fun fromName(name: String?): SmbDialect {
@@ -36,11 +42,14 @@ enum class SmbDialect(val label: String) {
     }
 }
 
-enum class AspectMode(val label: String) {
-    ORIGINAL("原始比例"),
-    FILL("铺满全屏"),
-    RATIO_16_9("16:9"),
-    RATIO_4_3("4:3");
+enum class AspectMode(private val zhLabel: String, private val enLabel: String) {
+    ORIGINAL("原始比例", "Original"),
+    FILL("铺满全屏", "Fill"),
+    RATIO_16_9("16:9", "16:9"),
+    RATIO_4_3("4:3", "4:3");
+
+    val label: String
+        get() = I18n.t(zhLabel, enLabel)
 
     fun next(): AspectMode {
         val all = values()
@@ -57,9 +66,20 @@ data class SubtitleSettings(
     val preserveAssStyle: Boolean = true
 ) {
     fun colorValue(): Int = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
-    fun colorLabel(): String = COLOR_LABELS[colorIndex.coerceIn(0, COLOR_LABELS.lastIndex)]
-    fun strokeLabel(): String = STROKE_LABELS[strokeMode.coerceIn(0, STROKE_LABELS.lastIndex)]
-    fun bgLabel(): String = BG_LABELS[bgMode.coerceIn(0, BG_LABELS.lastIndex)]
+    fun colorLabel(): String {
+        val idx = colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)
+        return I18n.t(COLOR_LABELS_ZH[idx], COLOR_LABELS_EN[idx])
+    }
+
+    fun strokeLabel(): String {
+        val idx = strokeMode.coerceIn(0, STROKE_LABELS_ZH.lastIndex)
+        return I18n.t(STROKE_LABELS_ZH[idx], STROKE_LABELS_EN[idx])
+    }
+
+    fun bgLabel(): String {
+        val idx = bgMode.coerceIn(0, BG_LABELS_ZH.lastIndex)
+        return I18n.t(BG_LABELS_ZH[idx], BG_LABELS_EN[idx])
+    }
 
     companion object {
         val COLOR_VALUES = intArrayOf(
@@ -69,9 +89,16 @@ data class SubtitleSettings(
             0xFFA5D6A7.toInt(),
             0xFFCFD8DC.toInt()
         )
-        val COLOR_LABELS = arrayOf("纯白", "暖黄", "冰青", "浅绿", "银灰")
-        val STROKE_LABELS = arrayOf("无描边", "细描边", "粗描边")
-        val BG_LABELS = arrayOf("无背景", "半透明", "深黑框")
+        val COLOR_LABELS_ZH = arrayOf("纯白", "暖黄", "冰青", "浅绿", "银灰")
+        val COLOR_LABELS_EN = arrayOf("White", "Warm Yellow", "Ice Cyan", "Light Green", "Silver")
+        val STROKE_LABELS_ZH = arrayOf("无描边", "细描边", "粗描边")
+        val STROKE_LABELS_EN = arrayOf("None", "Thin", "Thick")
+        val BG_LABELS_ZH = arrayOf("无背景", "半透明", "深黑框")
+        val BG_LABELS_EN = arrayOf("None", "Translucent", "Dark Box")
+
+        // 保留旧常量名以兼容既有调用
+        val STROKE_LABELS = STROKE_LABELS_ZH
+        val BG_LABELS = BG_LABELS_ZH
     }
 }
 
@@ -134,7 +161,7 @@ data class ShortcutItem(
             }
             return ShortcutItem(
                 id = obj.optString("id", UUID.randomUUID().toString()),
-                name = obj.optString("name", "未命名目录"),
+                name = obj.optString("name", I18n.t("未命名目录", "Untitled Folder")),
                 type = type,
                 host = obj.optString("host", ""),
                 port = obj.optInt("port", defaultPort),
@@ -230,13 +257,11 @@ data class AppSettings(
     val tier1MemMb: Int = 0,       // 0 表示自动采用本机推荐预设
     val tier2MemMb: Int = 0,       // 0 表示自动采用本机推荐预设
     val tier3UsbMb: Int = 300,     // 0 表示关闭外接 U 盘缓存
-    val tmdbApiKey: String = "",   // 保留字段以兼容旧调用，界面隐藏并固定使用内置默认 Key
+    val language: String = AppLanguage.AUTO.code,
+    val tmdbApiKey: String = "",   // 保留字段以兼容旧调用，固定使用内置默认 Key
     val tmdbProxyHost: String = ""
 )
 
-/**
- * 按本机可用内存堆与外接 U 盘剩余空间，计算 3 档缓存的建设性预设值与安全提示阈值
- */
 object CacheConfigHelper {
     data class MemoryPreset(
         val maxHeapMb: Int,
@@ -346,6 +371,7 @@ object AppStore {
     private const val KEY_CACHE_T1_MB = "cache_t1_mb"
     private const val KEY_CACHE_T2_MB = "cache_t2_mb"
     private const val KEY_CACHE_T3_MB = "cache_t3_mb"
+    private const val KEY_LANGUAGE = "app_language"
     private const val KEY_SUB_SCALE = "sub_scale"
     private const val KEY_SUB_MARGIN = "sub_margin"
     private const val KEY_SUB_COLOR = "sub_color"
@@ -474,24 +500,25 @@ object AppStore {
             tier1MemMb = prefs.getInt(KEY_CACHE_T1_MB, 0),
             tier2MemMb = prefs.getInt(KEY_CACHE_T2_MB, 0),
             tier3UsbMb = prefs.getInt(KEY_CACHE_T3_MB, 300),
+            language = prefs.getString(KEY_LANGUAGE, AppLanguage.AUTO.code) ?: AppLanguage.AUTO.code,
             tmdbApiKey = "",
             tmdbProxyHost = ""
         )
     }
 
-    /**
-     * 固定使用构建时内置的默认 TMDB API Key，不再暴露手动配置项
-     */
     fun effectiveTmdbApiKey(context: Context): String = BuildConfig.DEFAULT_TMDB_API_KEY
 
     fun saveSettings(context: Context, settings: AppSettings) {
+        val lang = AppLanguage.fromCode(settings.language)
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_USB_CACHE, settings.usbCachePath.trim())
             .putInt(KEY_CACHE_T1_MB, settings.tier1MemMb.coerceAtLeast(0))
             .putInt(KEY_CACHE_T2_MB, settings.tier2MemMb.coerceAtLeast(0))
             .putInt(KEY_CACHE_T3_MB, settings.tier3UsbMb.coerceAtLeast(0))
+            .putString(KEY_LANGUAGE, lang.code)
             .apply()
+        I18n.setLanguage(lang)
     }
 
     fun getSubtitleSettings(context: Context): SubtitleSettings {
