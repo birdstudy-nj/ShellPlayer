@@ -237,8 +237,9 @@ object AdaptiveCacheProxy {
             Thread(r, "ShellSubSniff").apply { isDaemon = true }
         }
 
+        // 兼容低内存安卓 4.4.2 盒子：按最大堆内存 20% 封顶（最低 6MB，常规设备保持 20MB）
         @Volatile private var tier: Int = 1
-        @Volatile private var maxChunks: Int = 40 // 第1档默认 20MB 纯内存
+        @Volatile private var maxChunks: Int = computeInitialTier1Chunks()
         @Volatile private var lastUpgradeTimeMs: Long = System.currentTimeMillis()
         @Volatile private var playbackStarted: Boolean = false
         @Volatile private var lastAlert: String = ""
@@ -262,6 +263,12 @@ object AdaptiveCacheProxy {
         private val tailLock = Any()
         private var tailCacheStart: Long = -1L
         private var tailCacheBytes: ByteArray? = null
+
+        private fun computeInitialTier1Chunks(): Int {
+            val maxHeap = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024 * 1024)
+            val safeBytes = (maxHeap * 20 / 100).coerceIn(6L * 1024 * 1024, 20L * 1024 * 1024)
+            return (safeBytes / CHUNK_SIZE).toInt().coerceAtLeast(12)
+        }
 
         fun isClosed(): Boolean = closed.get()
 
@@ -617,16 +624,30 @@ object AdaptiveCacheProxy {
 
                 if (tier == 1) {
                     val rt = Runtime.getRuntime()
+                    val maxHeap = rt.maxMemory()
                     val used = rt.totalMemory() - rt.freeMemory()
-                    val avail = (rt.maxMemory() - used).coerceAtLeast(0L)
-                    val targetBytes = (avail * 45 / 100).coerceIn(48L * 1024 * 1024, 128L * 1024 * 1024)
-                    val newChunks = (targetBytes / CHUNK_SIZE).toInt().coerceAtLeast(96)
+                    val avail = (maxHeap - used).coerceAtLeast(0L)
+                    // 严格按当前剩余空闲堆的 35% 扩容，总内存占用不超过最大堆的 50% 与 128MB，防 1GB 老设备 OOM
+                    val currentBytes = maxChunks.toLong() * CHUNK_SIZE
+                    val hardCap = (maxHeap * 50 / 100).coerceAtMost(128L * 1024 * 1024)
+                    val targetBytes = (currentBytes + avail * 35 / 100).coerceAtMost(hardCap)
+                    val newChunks = (targetBytes / CHUNK_SIZE).toInt().coerceAtLeast(maxChunks)
+
                     tier = 2
-                    maxChunks = newChunks
                     lastUpgradeTimeMs = now
-                    val mb = (newChunks.toLong() * CHUNK_SIZE) / (1024 * 1024)
-                    emitAlert("检测到网络卡顿，纯内存缓存已自动扩容至 ${mb}MB")
-                    lock.notifyAll()
+                    if (newChunks > maxChunks + 4) {
+                        maxChunks = newChunks
+                        val mb = (newChunks.toLong() * CHUNK_SIZE) / (1024 * 1024)
+                        emitAlert("检测到网络卡顿，纯内存缓存已安全扩容至 ${mb}MB")
+                        lock.notifyAll()
+                    } else {
+                        // 小内存老设备堆空间有限，若插有外接 U 盘直接切第 3 档
+                        val usbDir = resolveWritableUsbDir()
+                        if (usbDir != null && switchToUsbTierLocked(usbDir)) {
+                            emitAlert("设备内存较小，已自动启用外接 U 盘 300MB 缓存")
+                            lock.notifyAll()
+                        }
+                    }
                 } else if (tier == 2) {
                     lastUpgradeTimeMs = now
                     val usbDir = resolveWritableUsbDir()
