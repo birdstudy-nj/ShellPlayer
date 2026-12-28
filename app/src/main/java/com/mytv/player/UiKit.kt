@@ -1,41 +1,47 @@
 package com.mytv.player
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Build
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
-import android.widget.LinearLayout
 import android.widget.TextView
 
 object UiKit {
     val BG_ROOT = Color.parseColor("#0F1115")
+    val BG_SURFACE = Color.parseColor("#161A22")
     val BG_CARD = Color.parseColor("#1B1F27")
-    val BG_CARD_FOCUS = Color.parseColor("#232B3A")
-    val BG_SURFACE = Color.parseColor("#161920")
+    val BORDER_NORMAL = Color.parseColor("#2A303C")
     val ACCENT_BLUE = Color.parseColor("#2979FF")
-    val ACCENT_GREEN = Color.parseColor("#26A69A")
-    val ACCENT_ORANGE = Color.parseColor("#FFA726")
+    val ACCENT_GREEN = Color.parseColor("#2E7D32")
+    val ACCENT_ORANGE = Color.parseColor("#FB8C00")
     val TEXT_PRIMARY = Color.parseColor("#F5F7FA")
     val TEXT_SECONDARY = Color.parseColor("#9AA4B2")
-    val TEXT_MUTED = Color.parseColor("#667080")
-    val BORDER_NORMAL = Color.parseColor("#2A303C")
+    val TEXT_MUTED = Color.parseColor("#6B7280")
 
     fun dp(context: Context, value: Int): Int {
         return (value * context.resources.displayMetrics.density).toInt()
+    }
+
+    fun darkDialogTheme(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            android.R.style.Theme_DeviceDefault_Dialog_Alert
+        } else {
+            android.R.style.Theme_DeviceDefault_Dialog
+        }
     }
 
     fun roundedBg(
@@ -46,56 +52,49 @@ object UiKit {
         strokeWidthDp: Int = 0
     ): GradientDrawable {
         return GradientDrawable().apply {
-            setColor(fillColor)
+            shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(context, radiusDp).toFloat()
-            if (strokeWidthDp > 0) {
+            setColor(fillColor)
+            if (strokeWidthDp > 0 && strokeColor != Color.TRANSPARENT) {
                 setStroke(dp(context, strokeWidthDp), strokeColor)
             }
         }
     }
 
     fun focusableCardBg(context: Context, radiusDp: Int = 10): StateListDrawable {
-        val focused = roundedBg(context, BG_CARD_FOCUS, radiusDp, ACCENT_BLUE, 3)
+        val focused = roundedBg(context, Color.parseColor("#232C3D"), radiusDp, ACCENT_BLUE, 2)
+        val pressed = roundedBg(context, Color.parseColor("#1F2A3C"), radiusDp, ACCENT_BLUE, 2)
         val normal = roundedBg(context, BG_CARD, radiusDp, BORDER_NORMAL, 1)
         return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
             addState(intArrayOf(android.R.attr.state_focused), focused)
             addState(intArrayOf(android.R.attr.state_selected), focused)
-            addState(intArrayOf(android.R.attr.state_pressed), focused)
             addState(intArrayOf(), normal)
         }
     }
 
-    fun focusableButtonBg(
-        context: Context,
-        normalColor: Int = BG_CARD,
-        focusedColor: Int = ACCENT_BLUE,
-        radiusDp: Int = 6
-    ): StateListDrawable {
-        val focused = roundedBg(context, focusedColor, radiusDp, Color.WHITE, 2)
-        val normal = roundedBg(context, normalColor, radiusDp, BORDER_NORMAL, 1)
+    fun segmentedOptionBg(context: Context, selected: Boolean): StateListDrawable {
+        val normalFill = if (selected) Color.parseColor("#1D3557") else BG_CARD
+        val normalBorder = if (selected) ACCENT_BLUE else BORDER_NORMAL
+        val normalStroke = if (selected) 2 else 1
+        val focusedFill = if (selected) Color.parseColor("#254A7C") else Color.parseColor("#232C3D")
+        val focused = roundedBg(context, focusedFill, 7, Color.parseColor("#64B5F6"), 2)
+        val normal = roundedBg(context, normalFill, 7, normalBorder, normalStroke)
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), focused)
-            addState(intArrayOf(android.R.attr.state_selected), focused)
             addState(intArrayOf(android.R.attr.state_pressed), focused)
+            addState(intArrayOf(android.R.attr.state_focused), focused)
             addState(intArrayOf(), normal)
         }
     }
 
     fun listSelectorBg(context: Context): StateListDrawable {
-        val focused = roundedBg(context, Color.parseColor("#26354D"), 6, ACCENT_BLUE, 2)
-        val normal = roundedBg(context, Color.TRANSPARENT, 6)
+        val active = roundedBg(context, Color.parseColor("#253247"), 8, ACCENT_BLUE, 2)
+        val idle = roundedBg(context, Color.TRANSPARENT, 8)
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), focused)
-            addState(intArrayOf(android.R.attr.state_selected), focused)
-            addState(intArrayOf(android.R.attr.state_pressed), focused)
-            addState(intArrayOf(), normal)
-        }
-    }
-
-    fun attachScaleFocus(view: View) {
-        view.setOnFocusChangeListener { v, hasFocus ->
-            val scale = if (hasFocus) 1.04f else 1.0f
-            v.animate().scaleX(scale).scaleY(scale).setDuration(110).start()
+            addState(intArrayOf(android.R.attr.state_pressed), active)
+            addState(intArrayOf(android.R.attr.state_focused), active)
+            addState(intArrayOf(android.R.attr.state_selected), active)
+            addState(intArrayOf(), idle)
         }
     }
 
@@ -103,194 +102,242 @@ object UiKit {
         context: Context,
         label: String,
         normalColor: Int = BG_CARD,
-        focusedColor: Int = ACCENT_BLUE,
         onClick: () -> Unit
     ): Button {
+        val focused = roundedBg(context, ACCENT_BLUE, 7, Color.WHITE, 2)
+        val normal = roundedBg(context, normalColor, 7, BORDER_NORMAL, 1)
+        val bg = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), focused)
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), normal)
+        }
         return Button(context).apply {
             text = label
             textSize = 15f
             isAllCaps = false
+            isFocusable = true
             setTextColor(TEXT_PRIMARY)
-            background = focusableButtonBg(context, normalColor, focusedColor)
-            setPadding(dp(context, 16), dp(context, 8), dp(context, 16), dp(context, 8))
-            minimumHeight = dp(context, 38)
-            minHeight = dp(context, 38)
-            attachScaleFocus(this)
+            background = bg
+            setPadding(dp(context, 16), dp(context, 9), dp(context, 16), dp(context, 9))
+            minHeight = 0
+            minimumHeight = 0
             setOnClickListener { onClick() }
         }
     }
 
-    fun darkEditText(context: Context, hintText: String, initialValue: String = ""): EditText {
+    fun darkEditText(context: Context, hintText: String, initial: String = ""): EditText {
+        val focused = roundedBg(context, Color.parseColor("#11151E"), 6, ACCENT_BLUE, 2)
+        val normal = roundedBg(context, Color.parseColor("#11151E"), 6, BORDER_NORMAL, 1)
+        val bg = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), normal)
+        }
         return EditText(context).apply {
             hint = hintText
-            setText(initialValue)
-            textSize = 15f
+            setText(initial)
             setTextColor(TEXT_PRIMARY)
             setHintTextColor(TEXT_MUTED)
+            textSize = 15f
             isSingleLine = true
-            background = focusableCardBg(context, 6)
-            setPadding(dp(context, 12), dp(context, 9), dp(context, 12), dp(context, 9))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(context, 10)
-            }
+            background = bg
+            setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10))
         }
     }
 
-    fun fieldLabel(context: Context, label: String): TextView {
+    fun fieldLabel(context: Context, text: String): TextView {
         return TextView(context).apply {
-            text = label
+            this.text = text
             textSize = 13f
             setTextColor(TEXT_SECONDARY)
-            setPadding(0, dp(context, 2), 0, dp(context, 4))
+            setPadding(0, dp(context, 10), 0, dp(context, 4))
         }
     }
 
-    fun createThreeColorSeekDrawable(context: Context): LayerDrawable {
-        val bg = roundedBg(context, Color.parseColor("#3B4252"), 4)
-        val secondary = ClipDrawable(
-            roundedBg(context, Color.parseColor("#B0BEC5"), 4),
-            Gravity.START,
-            ClipDrawable.HORIZONTAL
-        )
-        val progress = ClipDrawable(
-            roundedBg(context, ACCENT_BLUE, 4),
-            Gravity.START,
-            ClipDrawable.HORIZONTAL
-        )
-        return LayerDrawable(arrayOf(bg, secondary, progress)).apply {
+    fun attachScaleFocus(view: View) {
+        view.setOnFocusChangeListener { v, hasFocus ->
+            val target = if (hasFocus) 1.03f else 1.0f
+            v.animate().scaleX(target).scaleY(target).setDuration(110).start()
+        }
+    }
+
+    fun createThreeColorSeekDrawable(context: Context): Drawable {
+        val bg = roundedBg(context, Color.parseColor("#445060"), 4)
+        val sec = ClipDrawable(roundedBg(context, Color.parseColor("#90A4AE"), 4), Gravity.START, ClipDrawable.HORIZONTAL)
+        val prog = ClipDrawable(roundedBg(context, ACCENT_BLUE, 4), Gravity.START, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf(bg, sec, prog)).apply {
             setId(0, android.R.id.background)
             setId(1, android.R.id.secondaryProgress)
             setId(2, android.R.id.progress)
         }
     }
 
-    // ==================== 纯矢量 Canvas 图标（彻底兼容 Android 6 无 Emoji 字库） ====================
+    // ==================== Canvas 自绘矢量图标（零字库依赖，兼容 Android 4.4.2+） ====================
 
     fun createFolderIcon(context: Context, sizeDp: Int = 22): Drawable {
-        val px = dp(context, sizeDp)
-        return object : Drawable() {
-            private val tabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E69500") }
-            private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFCA28") }
+        val px = dp(context, sizeDp).coerceAtLeast(16)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val w = px.toFloat()
+        val h = px.toFloat()
 
-            override fun getIntrinsicWidth(): Int = px
-            override fun getIntrinsicHeight(): Int = px
+        p.color = Color.parseColor("#D49B2A")
+        val tab = RectF(w * 0.08f, h * 0.16f, w * 0.48f, h * 0.42f)
+        c.drawRoundRect(tab, w * 0.09f, h * 0.09f, p)
 
-            override fun draw(canvas: Canvas) {
-                val b = bounds
-                val w = b.width().toFloat()
-                val h = b.height().toFloat()
-                val l = b.left.toFloat()
-                val t = b.top.toFloat()
-                val r = w * 0.10f
-
-                // 顶部文件夹标签
-                val tabRect = RectF(l + w * 0.06f, t + h * 0.16f, l + w * 0.48f, t + h * 0.42f)
-                canvas.drawRoundRect(tabRect, r, r, tabPaint)
-
-                // 文件夹主体
-                val bodyRect = RectF(l + w * 0.06f, t + h * 0.28f, l + w * 0.94f, t + h * 0.86f)
-                canvas.drawRoundRect(bodyRect, r, r, bodyPaint)
-            }
-
-            override fun setAlpha(alpha: Int) {
-                tabPaint.alpha = alpha
-                bodyPaint.alpha = alpha
-            }
-
-            override fun setColorFilter(colorFilter: ColorFilter?) {
-                tabPaint.colorFilter = colorFilter
-                bodyPaint.colorFilter = colorFilter
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-        }
+        p.color = Color.parseColor("#F5B841")
+        val body = RectF(w * 0.08f, h * 0.28f, w * 0.92f, h * 0.84f)
+        c.drawRoundRect(body, w * 0.12f, h * 0.12f, p)
+        return BitmapDrawable(context.resources, bmp)
     }
 
     fun createVideoIcon(context: Context, sizeDp: Int = 22): Drawable {
-        val px = dp(context, sizeDp)
-        return object : Drawable() {
-            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2979FF") }
-            private val playPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        val px = dp(context, sizeDp).coerceAtLeast(16)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val w = px.toFloat()
+        val h = px.toFloat()
 
-            override fun getIntrinsicWidth(): Int = px
-            override fun getIntrinsicHeight(): Int = px
+        p.color = Color.parseColor("#2979FF")
+        val body = RectF(w * 0.08f, h * 0.16f, w * 0.92f, h * 0.84f)
+        c.drawRoundRect(body, w * 0.14f, h * 0.14f, p)
 
-            override fun draw(canvas: Canvas) {
-                val b = bounds
-                val w = b.width().toFloat()
-                val h = b.height().toFloat()
-                val l = b.left.toFloat()
-                val t = b.top.toFloat()
-
-                val rect = RectF(l + w * 0.08f, t + h * 0.14f, l + w * 0.92f, t + h * 0.86f)
-                canvas.drawRoundRect(rect, w * 0.16f, w * 0.16f, bgPaint)
-
-                val path = Path().apply {
-                    moveTo(l + w * 0.40f, t + h * 0.32f)
-                    lineTo(l + w * 0.70f, t + h * 0.50f)
-                    lineTo(l + w * 0.40f, t + h * 0.68f)
-                    close()
-                }
-                canvas.drawPath(path, playPaint)
-            }
-
-            override fun setAlpha(alpha: Int) {
-                bgPaint.alpha = alpha
-                playPaint.alpha = alpha
-            }
-
-            override fun setColorFilter(colorFilter: ColorFilter?) {
-                bgPaint.colorFilter = colorFilter
-                playPaint.colorFilter = colorFilter
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        p.color = Color.WHITE
+        val tri = Path().apply {
+            moveTo(w * 0.40f, h * 0.34f)
+            lineTo(w * 0.40f, h * 0.66f)
+            lineTo(w * 0.68f, h * 0.50f)
+            close()
         }
+        c.drawPath(tri, p)
+        return BitmapDrawable(context.resources, bmp)
     }
 
     fun createBackIcon(context: Context, sizeDp: Int = 22): Drawable {
-        val px = dp(context, sizeDp)
-        return object : Drawable() {
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#9AA4B2")
-                style = Paint.Style.STROKE
-                strokeWidth = (px * 0.11f).coerceAtLeast(2f)
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-
-            override fun getIntrinsicWidth(): Int = px
-            override fun getIntrinsicHeight(): Int = px
-
-            override fun draw(canvas: Canvas) {
-                val b = bounds
-                val w = b.width().toFloat()
-                val h = b.height().toFloat()
-                val l = b.left.toFloat()
-                val t = b.top.toFloat()
-
-                val path = Path().apply {
-                    // 箭头
-                    moveTo(l + w * 0.42f, t + h * 0.24f)
-                    lineTo(l + w * 0.20f, t + h * 0.44f)
-                    lineTo(l + w * 0.42f, t + h * 0.64f)
-                    // 折线回转
-                    moveTo(l + w * 0.22f, t + h * 0.44f)
-                    lineTo(l + w * 0.72f, t + h * 0.44f)
-                    lineTo(l + w * 0.72f, t + h * 0.76f)
-                }
-                canvas.drawPath(path, paint)
-            }
-
-            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
-            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        val px = dp(context, sizeDp).coerceAtLeast(16)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#9AA4B2")
+            style = Paint.Style.STROKE
+            strokeWidth = px * 0.11f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
         }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        val path = Path().apply {
+            moveTo(w * 0.42f, h * 0.25f)
+            lineTo(w * 0.18f, h * 0.50f)
+            lineTo(w * 0.42f, h * 0.75f)
+            moveTo(w * 0.22f, h * 0.50f)
+            lineTo(w * 0.82f, h * 0.50f)
+        }
+        c.drawPath(path, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createArrowLeftIcon(context: Context, sizeDp: Int = 14, color: Int = ACCENT_BLUE): Drawable {
+        val px = dp(context, sizeDp).coerceAtLeast(12)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
+        }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        val path = Path().apply {
+            moveTo(w * 0.76f, h * 0.16f)
+            lineTo(w * 0.20f, h * 0.50f)
+            lineTo(w * 0.76f, h * 0.84f)
+            close()
+        }
+        c.drawPath(path, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createArrowRightIcon(context: Context, sizeDp: Int = 14, color: Int = ACCENT_BLUE): Drawable {
+        val px = dp(context, sizeDp).coerceAtLeast(12)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
+        }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        val path = Path().apply {
+            moveTo(w * 0.24f, h * 0.16f)
+            lineTo(w * 0.80f, h * 0.50f)
+            lineTo(w * 0.24f, h * 0.84f)
+            close()
+        }
+        c.drawPath(path, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createArrowDownIcon(context: Context, sizeDp: Int = 12, color: Int = TEXT_SECONDARY): Drawable {
+        val px = dp(context, sizeDp).coerceAtLeast(10)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
+        }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        val path = Path().apply {
+            moveTo(w * 0.16f, h * 0.28f)
+            lineTo(w * 0.84f, h * 0.28f)
+            lineTo(w * 0.50f, h * 0.76f)
+            close()
+        }
+        c.drawPath(path, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createCheckIcon(context: Context, sizeDp: Int = 15, color: Int = Color.parseColor("#80D8FF")): Drawable {
+        val px = dp(context, sizeDp).coerceAtLeast(12)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = px * 0.14f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        val path = Path().apply {
+            moveTo(w * 0.18f, h * 0.52f)
+            lineTo(w * 0.42f, h * 0.76f)
+            lineTo(w * 0.84f, h * 0.26f)
+        }
+        c.drawPath(path, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createCrossIcon(context: Context, sizeDp: Int = 14, color: Int = TEXT_MUTED): Drawable {
+        val px = dp(context, sizeDp).coerceAtLeast(12)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = px * 0.13f
+            strokeCap = Paint.Cap.ROUND
+        }
+        val w = px.toFloat()
+        val h = px.toFloat()
+        c.drawLine(w * 0.24f, h * 0.24f, w * 0.76f, h * 0.76f, p)
+        c.drawLine(w * 0.76f, h * 0.24f, w * 0.24f, h * 0.76f, p)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createPlayIcon(context: Context, sizeDp: Int = 14, color: Int = Color.parseColor("#80D8FF")): Drawable {
+        return createArrowRightIcon(context, sizeDp, color)
     }
 }
