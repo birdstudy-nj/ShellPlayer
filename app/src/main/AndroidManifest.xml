@@ -4,31 +4,19 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-
-    <!-- Android 6-12 读取本地/U盘；Android 6-10 写入外接 U 盘第3档缓存 -->
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
-    <uses-feature
-        android:name="android.hardware.touchscreen"
-        android:required="false" />
-    <uses-feature
-        android:name="android.software.leanback"
-        android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
 
     <application
-        android:allowBackup="false"
-        android:banner="@android:drawable/ic_media_play"
-        android:icon="@android:drawable/ic_media_play"
+        android:name=".ShellApp"
+        android:allowBackup="true"
         android:label="外壳播放器"
-        android:largeHeap="true"
-        android:requestLegacyExternalStorage="true"
-        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+        android:supportsRtl="false"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
         android:usesCleartextTraffic="true">
 
         <activity
@@ -44,7 +32,6 @@
 
         <activity
             android:name=".BrowserActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="false"
             android:screenOrientation="landscape" />
 
