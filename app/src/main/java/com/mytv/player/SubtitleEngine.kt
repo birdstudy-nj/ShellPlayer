@@ -13,6 +13,12 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Inflater
 
+enum class SubtitleLineRole {
+    CN,
+    EN,
+    OTHER
+}
+
 data class SubtitleSpan(
     val text: String,
     val colorOverride: Int? = null,
@@ -20,7 +26,8 @@ data class SubtitleSpan(
 )
 
 data class SubtitleLine(
-    val spans: List<SubtitleSpan>
+    val spans: List<SubtitleSpan>,
+    val role: SubtitleLineRole = SubtitleLineRole.OTHER
 )
 
 data class SubtitleCue(
@@ -48,7 +55,99 @@ data class SubtitleTrackOption(
     val embeddedTrack: ParsedSubtitleTrack? = null
 )
 
+object SubtitleTextHelper {
+    fun normalizeText(raw: String): String {
+        if (raw.isEmpty()) return raw
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                '\uFEFF', '\u200B', '\u200C', '\u200D', '\uFE0E', '\uFE0F' -> Unit
+                '\u00A0', '\u2002', '\u2003', '\u2009', '\u202F' -> sb.append(' ')
+                '\u2012', '\u2013', '\u2015', '\u2212' -> sb.append('-')
+                '\u2669' -> sb.append('♪')
+                '\u266C' -> sb.append('♫')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun isCjkChar(ch: Char): Boolean {
+        return (ch in '\u4E00'..'\u9FFF') ||
+            (ch in '\u3400'..'\u4DBF') ||
+            (ch in '\uF900'..'\uFAFF')
+    }
+
+    fun isLatinLetter(ch: Char): Boolean {
+        return (ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '\u00C0'..'\u024F')
+    }
+
+    /**
+     * 按字符构成判断行语种：只要含中文字符即归为 CN（防止中英混排句误判），
+     * 不含中文但含拉丁字母归为 EN，其余纯符号/数字归为 OTHER。
+     */
+    fun classifyLine(text: String): SubtitleLineRole {
+        var hasLatin = false
+        for (ch in text) {
+            if (isCjkChar(ch)) return SubtitleLineRole.CN
+            if (!hasLatin && isLatinLetter(ch)) hasLatin = true
+        }
+        return if (hasLatin) SubtitleLineRole.EN else SubtitleLineRole.OTHER
+    }
+
+    fun classifySpans(spans: List<SubtitleSpan>): SubtitleLineRole {
+        var hasLatin = false
+        for (sp in spans) {
+            for (ch in sp.text) {
+                if (isCjkChar(ch)) return SubtitleLineRole.CN
+                if (!hasLatin && isLatinLetter(ch)) hasLatin = true
+            }
+        }
+        return if (hasLatin) SubtitleLineRole.EN else SubtitleLineRole.OTHER
+    }
+
+    /**
+     * 抽样判断整轨字幕是否为中英双语（纯单语字幕不启用副字幕缩小与单语过滤）
+     */
+    fun isBilingualCues(cues: List<SubtitleCue>): Boolean {
+        if (cues.isEmpty()) return false
+        var cnLines = 0
+        var enLines = 0
+        val step = (cues.size / 80).coerceAtLeast(1)
+        var i = 0
+        var checked = 0
+        while (i < cues.size && checked < 80) {
+            for (line in cues[i].lines) {
+                when (line.role) {
+                    SubtitleLineRole.CN -> cnLines++
+                    SubtitleLineRole.EN -> enLines++
+                    SubtitleLineRole.OTHER -> Unit
+                }
+            }
+            if (cnLines >= 2 && enLines >= 2) return true
+            i += step
+            checked++
+        }
+        return cnLines > 0 && enLines > 0
+    }
+}
+
 object SmartCharsetDecoder {
+    // 高频简繁常用对白汉字集合，用于精准区分 GB18030(GBK) 与 Big5
+    private val COMMON_CJK_CHARS: Set<Char> = (
+        "的一是不了人我在有他这为之大来以个中上们到说国和地也子时道出而要于就下得可你年生" +
+            "自会那后能对着事其里所去行过家十用发天如然作方成者多日都三小军二无同么经法当" +
+            "起与好看学进种将还分此心前面又定见只主没公从但因些很想把回听知告诉问请让给走" +
+            "找做想爱笑哭吃喝睡跑快慢高低远近男女老少爸妈哥姐弟妹朋友先生小姐医生警察老师" +
+            "时间地方东西事情问题世界生命死亡真假对错必须应该可能已经刚刚现在以前以后今天" +
+            "明天昨天这里那里哪里什么怎么为什么谁呢吗啊吧呀哦啦哈" +
+            "這為來個們說國時會那後對著裡學進種將還見只沒從問請讓給愛開關點樣邊聽長機與體" +
+            "總話業電間氣頭書數難變線處觀離夢歡樂無車買賣東風雲飛馬鳥魚龍鳳嗎呢啊吧嘛喔" +
+            "妳誰哪怎甚麼為什麼知道應該已經現在以前以後這裡那裡東西事情問題時間地方朋友"
+        ).toHashSet()
+
+    private val COMMON_CJK_PUNCT: Set<Char> = "，。！？、；：“”‘’（）《》…—【】「」『』".toHashSet()
+
     fun decode(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
@@ -67,12 +166,45 @@ object SmartCharsetDecoder {
             return decoder.decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: CharacterCodingException) {
         }
-        for (csName in listOf("GB18030", "GBK", "Big5")) {
-            if (Charset.isSupported(csName)) {
-                return String(bytes, Charset.forName(csName))
-            }
+
+        val gbName = when {
+            Charset.isSupported("GB18030") -> "GB18030"
+            Charset.isSupported("GBK") -> "GBK"
+            else -> null
+        }
+        val hasBig5 = Charset.isSupported("Big5")
+
+        if (gbName != null && hasBig5) {
+            val sampleLen = minOf(bytes.size, 16 * 1024)
+            val gbSample = String(bytes, 0, sampleLen, Charset.forName(gbName))
+            val big5Sample = String(bytes, 0, sampleLen, Charset.forName("Big5"))
+            val gbScore = scoreChineseSample(gbSample)
+            val big5Score = scoreChineseSample(big5Sample)
+            val chosen = if (big5Score > gbScore + 8) "Big5" else gbName
+            return String(bytes, Charset.forName(chosen))
+        }
+        if (gbName != null) {
+            return String(bytes, Charset.forName(gbName))
+        }
+        if (hasBig5) {
+            return String(bytes, Charset.forName("Big5"))
         }
         return String(bytes, StandardCharsets.UTF_8)
+    }
+
+    private fun scoreChineseSample(text: String): Int {
+        var score = 0
+        for (ch in text) {
+            when {
+                ch == '\uFFFD' -> score -= 12
+                ch.code < 0x20 && ch != '\n' && ch != '\r' && ch != '\t' -> score -= 6
+                ch in '\u0080'..'\u009F' -> score -= 5
+                ch in COMMON_CJK_CHARS -> score += 4
+                ch in COMMON_CJK_PUNCT -> score += 3
+                SubtitleTextHelper.isCjkChar(ch) -> score -= 1
+            }
+        }
+        return score
     }
 }
 
@@ -126,12 +258,14 @@ object SrtParser {
             val color = colorHex?.let {
                 try { Color.parseColor("#$it") } catch (_: Exception) { null }
             }
-            val cleaned = raw
-                .replace(HTML_TAG_REGEX, "")
-                .replace(BRACE_TAG_REGEX, "")
-                .trim()
+            val cleaned = SubtitleTextHelper.normalizeText(
+                raw.replace(HTML_TAG_REGEX, "")
+                    .replace(BRACE_TAG_REGEX, "")
+                    .trim()
+            )
             if (cleaned.isNotEmpty()) {
-                out.add(SubtitleLine(listOf(SubtitleSpan(cleaned, colorOverride = color, relativeScale = 1.0f))))
+                val role = SubtitleTextHelper.classifyLine(cleaned)
+                out.add(SubtitleLine(listOf(SubtitleSpan(cleaned, colorOverride = color, relativeScale = 1.0f)), role))
             }
         }
         return out
@@ -317,7 +451,7 @@ object AssParser {
             var lastIdx = 0
             for (m in TAG_BLOCK_REGEX.findAll(rawLine)) {
                 if (m.range.first > lastIdx) {
-                    val seg = rawLine.substring(lastIdx, m.range.first)
+                    val seg = SubtitleTextHelper.normalizeText(rawLine.substring(lastIdx, m.range.first))
                     if (seg.isNotEmpty()) {
                         spans.add(SubtitleSpan(seg, currentColor, currentScale))
                     }
@@ -345,14 +479,15 @@ object AssParser {
                 lastIdx = m.range.last + 1
             }
             if (lastIdx < rawLine.length) {
-                val tail = rawLine.substring(lastIdx)
+                val tail = SubtitleTextHelper.normalizeText(rawLine.substring(lastIdx))
                 if (tail.isNotEmpty()) {
                     spans.add(SubtitleSpan(tail, currentColor, currentScale))
                 }
             }
             val nonBlank = spans.filter { it.text.isNotBlank() }
             if (nonBlank.isNotEmpty()) {
-                parsedLines.add(SubtitleLine(nonBlank))
+                val role = SubtitleTextHelper.classifySpans(nonBlank)
+                parsedLines.add(SubtitleLine(nonBlank, role))
             }
         }
 
@@ -632,7 +767,6 @@ object LocalSubtitleExtractor {
                             }
                         }
                     }
-                    // 关键修复：与 childStart 比较，避免读完 0xE7 时间戳后 reader.pos == cNext 误退出
                     if (cNext <= childStart) break
                     if (reader.pos != cNext) reader.seek(cNext)
                 }
@@ -997,6 +1131,7 @@ class MkvLiveSubtitleSniffer(
     }
 
     private val cuesByTrack = ConcurrentHashMap<Int, MutableList<SubtitleCue>>()
+    private val langMaskByTrack = ConcurrentHashMap<Int, Int>() // bit0=CN, bit1=EN
     private val seenKeys = ConcurrentHashMap<String, Boolean>()
 
     private var syncedToCluster = false
@@ -1012,6 +1147,11 @@ class MkvLiveSubtitleSniffer(
     private var pendingDuration = -1L
 
     fun hasTargetTracks(): Boolean = trackMap.isNotEmpty()
+
+    fun isBilingualTrack(trackNumber: Int): Boolean {
+        val mask = langMaskByTrack[trackNumber] ?: 0
+        return (mask and 0x3) == 0x3
+    }
 
     @Synchronized
     fun onChunk(chunkOffset: Long, chunkData: ByteArray) {
@@ -1200,6 +1340,13 @@ class MkvLiveSubtitleSniffer(
         val cue = MkvBlockDecoder.decodeBlockToCue(
             rawBlock, currentClusterTime, duration, timecodeScale, track, sheet
         ) ?: return
+
+        var mask = langMaskByTrack[trackNumber] ?: 0
+        for (line in cue.lines) {
+            if (line.role == SubtitleLineRole.CN) mask = mask or 1
+            else if (line.role == SubtitleLineRole.EN) mask = mask or 2
+        }
+        langMaskByTrack[trackNumber] = mask
 
         val dedupKey = "${trackNumber}_${cue.startMs}_${cue.lines.firstOrNull()?.spans?.firstOrNull()?.text?.take(12)}"
         if (seenKeys.putIfAbsent(dedupKey, true) != null) return
