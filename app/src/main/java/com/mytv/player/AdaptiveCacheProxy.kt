@@ -13,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -272,6 +273,7 @@ object AdaptiveCacheProxy {
                 val n = session.readAt(myGen, pos, buf, 0, toRead)
                 if (n <= 0) break
                 output.write(buf, 0, n)
+                session.recordClientDelivered(n)
                 pos += n
                 remaining -= n
             }
@@ -331,12 +333,20 @@ object AdaptiveCacheProxy {
         private val lock = Object()
         private val diskLock = Any()
         private val clientLock = Any()
+        private val historyLock = Any()
         private val closed = AtomicBoolean(false)
 
         @Volatile private var lowPrefetchMode: Boolean = initialLowPrefetch
         private val httpReqCount = AtomicInteger(0)
         private val tailProbeCount = AtomicInteger(0)
-        @Volatile private var lastShortHttp: String = "-"
+        private val netErrorCount = AtomicInteger(0)
+        private val httpHistory = ArrayDeque<String>()
+        @Volatile private var lastReadWaitMs: Long = 0L
+
+        @Volatile private var clientSpeedBytesPerSec: Long = 0L
+        @Volatile private var clientLastDeliveryMs: Long = 0L
+        private var clientWindowBytes: Long = 0L
+        private var clientWindowStartMs: Long = System.currentTimeMillis()
 
         @Volatile private var currentMainGen: Long = 0L
         private var activeMainSocket: Socket? = null
@@ -403,22 +413,72 @@ object AdaptiveCacheProxy {
 
         fun recordHttpExchange(method: String, statusCode: Int, rangeStart: Long, isTail: Boolean) {
             val mb = rangeStart / (1024L * 1024L)
-            if (isTail) {
-                tailProbeCount.incrementAndGet()
-                lastShortHttp = "TAIL->$statusCode@${mb}M"
-            } else {
-                httpReqCount.incrementAndGet()
-                lastShortHttp = "$method->$statusCode@${mb}M"
+            val tag = when {
+                isTail -> {
+                    tailProbeCount.incrementAndGet()
+                    "T${mb}M"
+                }
+                method == "HEAD" -> {
+                    httpReqCount.incrementAndGet()
+                    "H:$statusCode"
+                }
+                else -> {
+                    val n = httpReqCount.incrementAndGet()
+                    "#$n:${mb}M($statusCode)"
+                }
+            }
+            synchronized(historyLock) {
+                httpHistory.addLast(tag)
+                while (httpHistory.size > 4) httpHistory.removeFirst()
+            }
+        }
+
+        fun recordClientDelivered(bytes: Int) {
+            val now = System.currentTimeMillis()
+            clientLastDeliveryMs = now
+            clientWindowBytes += bytes
+            val elapsed = now - clientWindowStartMs
+            if (elapsed >= 600) {
+                clientSpeedBytesPerSec = (clientWindowBytes * 1000L) / elapsed
+                clientWindowBytes = 0L
+                clientWindowStartMs = now
+            }
+        }
+
+        private fun formatCompactRate(bps: Long): String {
+            return when {
+                bps <= 0L -> "0"
+                bps >= 1024L * 1024L -> String.format(Locale.US, "%.1fM/s", bps / (1024.0 * 1024.0))
+                else -> String.format(Locale.US, "%.0fK/s", bps / 1024.0)
             }
         }
 
         fun debugDiag(): String {
             val readMb = lastReadOffset / (1024L * 1024L)
             val totalMb = (totalLength / (1024L * 1024L)).coerceAtLeast(1L)
+            val now = System.currentTimeMillis()
+            val pullBps = if (now - clientLastDeliveryMs > 1500L) 0L else clientSpeedBytesPerSec
             val lpTag = if (lowPrefetchMode) ",LP" else ""
-            val sGen = synchronized(lock) { seekGeneration }
-            return "Req:${readMb}/${totalMb}MB(#${httpReqCount.get()},T${tailProbeCount.get()},S$sGen$lpTag) $lastShortHttp"
+
+            val (sGen, fetchStr, cachedChunks, capChunks) = synchronized(lock) {
+                val fStr = if (fetchingChunkIdx >= 0) {
+                    val kb = if (activeChunkIdx == fetchingChunkIdx) activeChunkFilled / 1024 else 0
+                    "C$fetchingChunkIdx(${kb}K)"
+                } else {
+                    "IDLE"
+                }
+                val cnt = if (tier == 3 && usbRaf != null) usbChunkToSlot.size else ramChunks.size
+                Quad(seekGeneration, fStr, cnt, maxChunks)
+            }
+
+            val hist = synchronized(historyLock) {
+                if (httpHistory.isEmpty()) "-" else httpHistory.joinToString(">")
+            }
+
+            return "Read:${readMb}/${totalMb}M(+${formatCompactRate(pullBps)}) | Fetch:$fetchStr | Buf:$cachedChunks/${capChunks}c | W:${lastReadWaitMs}ms | #${httpReqCount.get()}(T${tailProbeCount.get()},S$sGen,E${netErrorCount.get()}$lpTag) [$hist]"
         }
+
+        private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
         fun activateMainClient(socket: Socket, rangeStart: Long): Long {
             val gen: Long
@@ -690,7 +750,6 @@ object AdaptiveCacheProxy {
                     val buf: ByteArray = try {
                         ByteArray(expectedLen)
                     } catch (_: OutOfMemoryError) {
-                        // 用户手动设置了高于设备承载的内存值时的防崩兜底：自动收缩一半缓存并释放内存
                         synchronized(lock) {
                             val shrinkTo = (ramChunks.size / 2).coerceAtLeast(8)
                             maxChunks = shrinkTo
@@ -841,6 +900,7 @@ object AdaptiveCacheProxy {
                             continue
                         }
 
+                        netErrorCount.incrementAndGet()
                         consecutiveErrors++
                         if (consecutiveErrors == 1) {
                             emitAlert(I18n.t("网络波动，后台正在自动重连...", "Network jitter, reconnecting in background..."))
@@ -865,7 +925,6 @@ object AdaptiveCacheProxy {
 
         private fun findNextChunkToFetchLocked(): Long {
             val base = readChunkCursor.coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
-            // 续播等待跳转期间只轻预读最多 1MB，避免浪费片头带宽或抢占连接
             val aheadChunks = if (lowPrefetchMode) 1L else (maxChunks - 4).coerceAtLeast(4).toLong()
             val lookAheadLimit = (base + aheadChunks).coerceAtMost(totalChunks - 1)
             for (c in base..lookAheadLimit) {
@@ -1082,6 +1141,7 @@ object AdaptiveCacheProxy {
                     if (avail == 0) return -1
                     val toCopy = minOf(len, avail)
                     System.arraycopy(localRam, inChunkOff, dest, destOff, toCopy)
+                    lastReadWaitMs = System.currentTimeMillis() - waitStart
                     return toCopy
                 }
 
@@ -1095,6 +1155,7 @@ object AdaptiveCacheProxy {
                             raf.seek(pinnedUsbSlot.toLong() * CHUNK_SIZE + inChunkOff)
                             raf.readFully(dest, destOff, toCopy)
                         }
+                        lastReadWaitMs = System.currentTimeMillis() - waitStart
                         toCopy
                     } finally {
                         unpinUsbSlot(pinnedUsbSlot)
@@ -1105,6 +1166,7 @@ object AdaptiveCacheProxy {
                 if (localActive != null && activeAvail > 0) {
                     val toCopy = minOf(len, activeAvail)
                     System.arraycopy(localActive, inChunkOff, dest, destOff, toCopy)
+                    lastReadWaitMs = System.currentTimeMillis() - waitStart
                     return toCopy
                 }
 
