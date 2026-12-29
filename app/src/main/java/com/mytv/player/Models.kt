@@ -1,6 +1,7 @@
 package com.mytv.player
 
 import android.content.Context
+import android.graphics.Color
 import android.os.StatFs
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,19 +58,74 @@ enum class AspectMode(private val zhLabel: String, private val enLabel: String) 
     }
 }
 
-data class SubtitleSettings(
-    val scalePercent: Int = 100,       // 60 ~ 200（SRT / 统一覆盖）
-    val assScalePercent: Int = 100,    // 60 ~ 200（ASS 保留样式独立缩放）
-    val bottomMarginPercent: Int = 8,  // 2 ~ 45
-    val colorIndex: Int = 0,           // 0=白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
-    val strokeMode: Int = 1,           // 0=无, 1=细描边, 2=粗描边
-    val bgMode: Int = 0,               // 0=无背景, 1=半透明黑, 2=深黑底框
-    val preserveAssStyle: Boolean = true
+enum class BilingualDisplayMode(private val zhLabel: String, private val enLabel: String) {
+    BOTH("双语", "Bilingual"),
+    CN_ONLY("仅中文", "CN Only"),
+    EN_ONLY("仅英文", "EN Only");
+
+    val label: String
+        get() = I18n.t(zhLabel, enLabel)
+
+    companion object {
+        fun fromOrdinal(ord: Int): BilingualDisplayMode {
+            val all = values()
+            return all.getOrElse(ord) { BOTH }
+        }
+    }
+}
+
+enum class AssOverrideMode(private val zhLabel: String, private val enLabel: String) {
+    PRESERVE_ALL("保留全部", "Preserve All"),
+    OVERRIDE_BOTTOM("仅覆盖底部", "Bottom Only"),
+    OVERRIDE_ALL("全部覆盖", "Override All");
+
+    val label: String
+        get() = I18n.t(zhLabel, enLabel)
+
+    companion object {
+        fun fromOrdinal(ord: Int): AssOverrideMode {
+            val all = values()
+            return all.getOrElse(ord) { PRESERVE_ALL }
+        }
+    }
+}
+
+data class SubtitleLangStyle(
+    val scalePercent: Int = 100,      // 60 ~ 200，步进 10%
+    val weightIndex: Int = 2,         // 0=常规, 1=微粗, 2=加粗, 3=特粗
+    val colorIndex: Int = 0,          // 0=纯白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
+    val brightnessIndex: Int = 0,     // 0=100%, 1=85%, 2=70%, 3=55%, 4=40%
+    val strokeMode: Int = 1,          // 0=无边框, 1=细边框, 2=粗边框
+    val borderAlphaIndex: Int = 2     // 0=浅, 1=中, 2=深
 ) {
-    fun colorValue(): Int = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
+    fun effectiveTextColor(): Int {
+        val base = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
+        val factor = BRIGHTNESS_FACTORS[brightnessIndex.coerceIn(0, BRIGHTNESS_FACTORS.lastIndex)]
+        val r = (Color.red(base) * factor).roundToInt().coerceIn(0, 255)
+        val g = (Color.green(base) * factor).roundToInt().coerceIn(0, 255)
+        val b = (Color.blue(base) * factor).roundToInt().coerceIn(0, 255)
+        return Color.argb(255, r, g, b)
+    }
+
+    fun effectiveBorderColor(): Int {
+        val base = MATCHING_BORDER_VALUES[colorIndex.coerceIn(0, MATCHING_BORDER_VALUES.lastIndex)]
+        val alpha = BORDER_ALPHA_VALUES[borderAlphaIndex.coerceIn(0, BORDER_ALPHA_VALUES.lastIndex)]
+        return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
+    }
+
     fun colorLabel(): String {
-        val idx = colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)
+        val idx = colorIndex.coerceIn(0, COLOR_LABELS_ZH.lastIndex)
         return I18n.t(COLOR_LABELS_ZH[idx], COLOR_LABELS_EN[idx])
+    }
+
+    fun brightnessLabel(): String {
+        val idx = brightnessIndex.coerceIn(0, BRIGHTNESS_LABELS.lastIndex)
+        return BRIGHTNESS_LABELS[idx]
+    }
+
+    fun weightLabel(): String {
+        val idx = weightIndex.coerceIn(0, WEIGHT_LABELS_ZH.lastIndex)
+        return I18n.t(WEIGHT_LABELS_ZH[idx], WEIGHT_LABELS_EN[idx])
     }
 
     fun strokeLabel(): String {
@@ -77,29 +133,104 @@ data class SubtitleSettings(
         return I18n.t(STROKE_LABELS_ZH[idx], STROKE_LABELS_EN[idx])
     }
 
+    fun borderAlphaLabel(): String {
+        val idx = borderAlphaIndex.coerceIn(0, BORDER_ALPHA_LABELS_ZH.lastIndex)
+        return I18n.t(BORDER_ALPHA_LABELS_ZH[idx], BORDER_ALPHA_LABELS_EN[idx])
+    }
+
+    companion object {
+        val COLOR_VALUES = intArrayOf(
+            0xFFFFFFFF.toInt(), // 纯白
+            0xFFFFE082.toInt(), // 暖黄
+            0xFF80DEEA.toInt(), // 冰青
+            0xFFA5D6A7.toInt(), // 浅绿
+            0xFFCFD8DC.toInt()  // 银灰
+        )
+
+        // 针对各预设文字色手调的同色系极深描边，兼顾清晰度与电影感
+        val MATCHING_BORDER_VALUES = intArrayOf(
+            0xFF000000.toInt(), // 纯白 -> 纯黑
+            0xFF3E2406.toInt(), // 暖黄 -> 深琥珀褐
+            0xFF072B36.toInt(), // 冰青 -> 深海青
+            0xFF0E2C14.toInt(), // 浅绿 -> 深松绿
+            0xFF1A2024.toInt()  // 银灰 -> 深炭灰
+        )
+
+        val COLOR_LABELS_ZH = arrayOf("纯白", "暖黄", "冰青", "浅绿", "银灰")
+        val COLOR_LABELS_EN = arrayOf("White", "Warm Yellow", "Ice Cyan", "Light Green", "Silver")
+
+        val BRIGHTNESS_FACTORS = floatArrayOf(1.00f, 0.85f, 0.70f, 0.55f, 0.40f)
+        val BRIGHTNESS_LABELS = arrayOf("100%", "85%", "70%", "55%", "40%")
+
+        val WEIGHT_LABELS_ZH = arrayOf("常规", "微粗", "加粗", "特粗")
+        val WEIGHT_LABELS_EN = arrayOf("Normal", "Medium", "Bold", "Extra Bold")
+
+        val STROKE_LABELS_ZH = arrayOf("无边框", "细边框", "粗边框")
+        val STROKE_LABELS_EN = arrayOf("None", "Thin", "Thick")
+
+        val BORDER_ALPHA_VALUES = intArrayOf(115, 180, 240)
+        val BORDER_ALPHA_LABELS_ZH = arrayOf("浅", "中", "深")
+        val BORDER_ALPHA_LABELS_EN = arrayOf("Light", "Medium", "Deep")
+
+        val DEFAULT_CN = SubtitleLangStyle(
+            scalePercent = 100,
+            weightIndex = 2,
+            colorIndex = 0,
+            brightnessIndex = 0,
+            strokeMode = 1,
+            borderAlphaIndex = 2
+        )
+
+        val DEFAULT_EN = SubtitleLangStyle(
+            scalePercent = 70,
+            weightIndex = 0,
+            colorIndex = 0,
+            brightnessIndex = 1,
+            strokeMode = 1,
+            borderAlphaIndex = 2
+        )
+
+        /**
+         * 为 ASS 自带彩色文字自动生成柔和的同色系极深边框
+         */
+        fun deriveDeepBorderForColor(argb: Int, borderAlphaIndex: Int): Int {
+            val alpha = BORDER_ALPHA_VALUES[borderAlphaIndex.coerceIn(0, BORDER_ALPHA_VALUES.lastIndex)]
+            val hsv = FloatArray(3)
+            Color.colorToHSV(argb, hsv)
+            if (hsv[1] < 0.12f) {
+                return Color.argb(alpha, 0, 0, 0)
+            }
+            // 黄色区间略微偏暖，避免压暗后发绿显脏
+            if (hsv[0] in 42f..68f) {
+                hsv[0] = (hsv[0] - 12f).coerceAtLeast(28f)
+            }
+            hsv[1] = (hsv[1] * 1.15f).coerceIn(0.35f, 0.90f)
+            hsv[2] = 0.22f
+            val darkRgb = Color.HSVToColor(hsv)
+            return Color.argb(alpha, Color.red(darkRgb), Color.green(darkRgb), Color.blue(darkRgb))
+        }
+    }
+}
+
+data class SubtitleSettings(
+    val bilingualMode: BilingualDisplayMode = BilingualDisplayMode.BOTH,
+    val bottomMarginPercent: Int = 8, // 2 ~ 45
+    val bgMode: Int = 0,              // 0=无背景, 1=半透明, 2=深黑框
+    val assOverrideMode: AssOverrideMode = AssOverrideMode.PRESERVE_ALL,
+    val assScalePercent: Int = 100,   // 60 ~ 200（ASS 保留样式独立缩放）
+    val cnStyle: SubtitleLangStyle = SubtitleLangStyle.DEFAULT_CN,
+    val enStyle: SubtitleLangStyle = SubtitleLangStyle.DEFAULT_EN
+) {
     fun bgLabel(): String {
         val idx = bgMode.coerceIn(0, BG_LABELS_ZH.lastIndex)
         return I18n.t(BG_LABELS_ZH[idx], BG_LABELS_EN[idx])
     }
 
     companion object {
-        val COLOR_VALUES = intArrayOf(
-            0xFFFFFFFF.toInt(),
-            0xFFFFE082.toInt(),
-            0xFF80DEEA.toInt(),
-            0xFFA5D6A7.toInt(),
-            0xFFCFD8DC.toInt()
-        )
-        val COLOR_LABELS_ZH = arrayOf("纯白", "暖黄", "冰青", "浅绿", "银灰")
-        val COLOR_LABELS_EN = arrayOf("White", "Warm Yellow", "Ice Cyan", "Light Green", "Silver")
-        val STROKE_LABELS_ZH = arrayOf("无描边", "细描边", "粗描边")
-        val STROKE_LABELS_EN = arrayOf("None", "Thin", "Thick")
         val BG_LABELS_ZH = arrayOf("无背景", "半透明", "深黑框")
         val BG_LABELS_EN = arrayOf("None", "Translucent", "Dark Box")
 
-        // 保留旧常量名以兼容既有调用
-        val STROKE_LABELS = STROKE_LABELS_ZH
-        val BG_LABELS = BG_LABELS_ZH
+        fun defaults(): SubtitleSettings = SubtitleSettings()
     }
 }
 
@@ -373,14 +504,33 @@ object AppStore {
     private const val KEY_CACHE_T2_MB = "cache_t2_mb"
     private const val KEY_CACHE_T3_MB = "cache_t3_mb"
     private const val KEY_LANGUAGE = "app_language"
+
+    // 旧版字幕键（用于平滑迁移）
     private const val KEY_SUB_SCALE = "sub_scale"
     private const val KEY_SUB_MARGIN = "sub_margin"
     private const val KEY_SUB_COLOR = "sub_color"
     private const val KEY_SUB_STROKE = "sub_stroke"
     private const val KEY_SUB_BG = "sub_bg"
     private const val KEY_SUB_ASS = "sub_preserve_ass"
-    private const val MAX_RECORDS = 60
     private const val KEY_SUB_ASS_SCALE = "sub_ass_scale"
+
+    // 新版双语分组字幕键
+    private const val KEY_SUB_BILINGUAL_MODE = "sub_bilingual_mode"
+    private const val KEY_SUB_ASS_MODE = "sub_ass_override_mode"
+    private const val KEY_SUB_CN_SCALE = "sub_cn_scale"
+    private const val KEY_SUB_CN_WEIGHT = "sub_cn_weight"
+    private const val KEY_SUB_CN_COLOR = "sub_cn_color"
+    private const val KEY_SUB_CN_BRIGHT = "sub_cn_bright"
+    private const val KEY_SUB_CN_STROKE = "sub_cn_stroke"
+    private const val KEY_SUB_CN_BORDER_ALPHA = "sub_cn_border_alpha"
+    private const val KEY_SUB_EN_SCALE = "sub_en_scale"
+    private const val KEY_SUB_EN_WEIGHT = "sub_en_weight"
+    private const val KEY_SUB_EN_COLOR = "sub_en_color"
+    private const val KEY_SUB_EN_BRIGHT = "sub_en_bright"
+    private const val KEY_SUB_EN_STROKE = "sub_en_stroke"
+    private const val KEY_SUB_EN_BORDER_ALPHA = "sub_en_border_alpha"
+
+    private const val MAX_RECORDS = 60
 
     fun getShortcuts(context: Context): MutableList<ShortcutItem> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -525,27 +675,65 @@ object AppStore {
 
     fun getSubtitleSettings(context: Context): SubtitleSettings {
         val p = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val defCn = SubtitleLangStyle.DEFAULT_CN
+        val defEn = SubtitleLangStyle.DEFAULT_EN
+
+        val assMode = if (p.contains(KEY_SUB_ASS_MODE)) {
+            AssOverrideMode.fromOrdinal(p.getInt(KEY_SUB_ASS_MODE, AssOverrideMode.PRESERVE_ALL.ordinal))
+        } else {
+            val legacyPreserve = p.getBoolean(KEY_SUB_ASS, true)
+            if (legacyPreserve) AssOverrideMode.PRESERVE_ALL else AssOverrideMode.OVERRIDE_ALL
+        }
+
+        val cnStyle = SubtitleLangStyle(
+            scalePercent = p.getInt(KEY_SUB_CN_SCALE, p.getInt(KEY_SUB_SCALE, defCn.scalePercent)).coerceIn(60, 200),
+            weightIndex = p.getInt(KEY_SUB_CN_WEIGHT, defCn.weightIndex).coerceIn(0, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex),
+            colorIndex = p.getInt(KEY_SUB_CN_COLOR, p.getInt(KEY_SUB_COLOR, defCn.colorIndex)).coerceIn(0, SubtitleLangStyle.COLOR_VALUES.lastIndex),
+            brightnessIndex = p.getInt(KEY_SUB_CN_BRIGHT, defCn.brightnessIndex).coerceIn(0, SubtitleLangStyle.BRIGHTNESS_FACTORS.lastIndex),
+            strokeMode = p.getInt(KEY_SUB_CN_STROKE, p.getInt(KEY_SUB_STROKE, defCn.strokeMode)).coerceIn(0, SubtitleLangStyle.STROKE_LABELS_ZH.lastIndex),
+            borderAlphaIndex = p.getInt(KEY_SUB_CN_BORDER_ALPHA, defCn.borderAlphaIndex).coerceIn(0, SubtitleLangStyle.BORDER_ALPHA_VALUES.lastIndex)
+        )
+
+        val enStyle = SubtitleLangStyle(
+            scalePercent = p.getInt(KEY_SUB_EN_SCALE, defEn.scalePercent).coerceIn(60, 200),
+            weightIndex = p.getInt(KEY_SUB_EN_WEIGHT, defEn.weightIndex).coerceIn(0, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex),
+            colorIndex = p.getInt(KEY_SUB_EN_COLOR, defEn.colorIndex).coerceIn(0, SubtitleLangStyle.COLOR_VALUES.lastIndex),
+            brightnessIndex = p.getInt(KEY_SUB_EN_BRIGHT, defEn.brightnessIndex).coerceIn(0, SubtitleLangStyle.BRIGHTNESS_FACTORS.lastIndex),
+            strokeMode = p.getInt(KEY_SUB_EN_STROKE, defEn.strokeMode).coerceIn(0, SubtitleLangStyle.STROKE_LABELS_ZH.lastIndex),
+            borderAlphaIndex = p.getInt(KEY_SUB_EN_BORDER_ALPHA, defEn.borderAlphaIndex).coerceIn(0, SubtitleLangStyle.BORDER_ALPHA_VALUES.lastIndex)
+        )
+
         return SubtitleSettings(
-            scalePercent = p.getInt(KEY_SUB_SCALE, 100).coerceIn(60, 200),
-            assScalePercent = p.getInt(KEY_SUB_ASS_SCALE, 100).coerceIn(60, 200),
+            bilingualMode = BilingualDisplayMode.fromOrdinal(p.getInt(KEY_SUB_BILINGUAL_MODE, BilingualDisplayMode.BOTH.ordinal)),
             bottomMarginPercent = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45),
-            colorIndex = p.getInt(KEY_SUB_COLOR, 0).coerceIn(0, SubtitleSettings.COLOR_VALUES.lastIndex),
-            strokeMode = p.getInt(KEY_SUB_STROKE, 1).coerceIn(0, 2),
-            bgMode = p.getInt(KEY_SUB_BG, 0).coerceIn(0, 2),
-            preserveAssStyle = p.getBoolean(KEY_SUB_ASS, true)
+            bgMode = p.getInt(KEY_SUB_BG, 0).coerceIn(0, SubtitleSettings.BG_LABELS_ZH.lastIndex),
+            assOverrideMode = assMode,
+            assScalePercent = p.getInt(KEY_SUB_ASS_SCALE, 100).coerceIn(60, 200),
+            cnStyle = cnStyle,
+            enStyle = enStyle
         )
     }
 
     fun saveSubtitleSettings(context: Context, s: SubtitleSettings) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putInt(KEY_SUB_SCALE, s.scalePercent)
-            .putInt(KEY_SUB_ASS_SCALE, s.assScalePercent)
+            .putInt(KEY_SUB_BILINGUAL_MODE, s.bilingualMode.ordinal)
             .putInt(KEY_SUB_MARGIN, s.bottomMarginPercent)
-            .putInt(KEY_SUB_COLOR, s.colorIndex)
-            .putInt(KEY_SUB_STROKE, s.strokeMode)
             .putInt(KEY_SUB_BG, s.bgMode)
-            .putBoolean(KEY_SUB_ASS, s.preserveAssStyle)
+            .putInt(KEY_SUB_ASS_MODE, s.assOverrideMode.ordinal)
+            .putInt(KEY_SUB_ASS_SCALE, s.assScalePercent)
+            .putInt(KEY_SUB_CN_SCALE, s.cnStyle.scalePercent)
+            .putInt(KEY_SUB_CN_WEIGHT, s.cnStyle.weightIndex)
+            .putInt(KEY_SUB_CN_COLOR, s.cnStyle.colorIndex)
+            .putInt(KEY_SUB_CN_BRIGHT, s.cnStyle.brightnessIndex)
+            .putInt(KEY_SUB_CN_STROKE, s.cnStyle.strokeMode)
+            .putInt(KEY_SUB_CN_BORDER_ALPHA, s.cnStyle.borderAlphaIndex)
+            .putInt(KEY_SUB_EN_SCALE, s.enStyle.scalePercent)
+            .putInt(KEY_SUB_EN_WEIGHT, s.enStyle.weightIndex)
+            .putInt(KEY_SUB_EN_COLOR, s.enStyle.colorIndex)
+            .putInt(KEY_SUB_EN_BRIGHT, s.enStyle.brightnessIndex)
+            .putInt(KEY_SUB_EN_STROKE, s.enStyle.strokeMode)
+            .putInt(KEY_SUB_EN_BORDER_ALPHA, s.enStyle.borderAlphaIndex)
             .apply()
     }
 }
