@@ -46,8 +46,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val SEEK_RESUME_STAY_MS = 2_000L
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val RESUME_WARMUP_PLAY_MS = 3_000L
-        const val STALL_AUTORECOVER_MS = 12_000L
-        const val STALL_AUTORECOVER_COOLDOWN_MS = 12_000L
+        const val STALL_AUTORECOVER_MS = 7_000L
+        const val STALL_AUTORECOVER_COOLDOWN_MS = 8_000L
         const val STALL_AUTORECOVER_MAX_RETRIES = 2
         const val DOUBLE_BACK_INTERVAL_MS = 2_500L
     }
@@ -3475,7 +3475,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun releaseAll(saveProgress: Boolean) {
         if (saveProgress) saveCurrentProgressIfPrepared()
         if (PlaybackDebugRecorder.isRecording()) {
-            PlaybackDebugRecorder.stopActiveSession(if (saveProgress) "退出播放" else "切换播放")
+            PlaybackDebugRecorder.stopActiveSession(
+                reasonZh = if (saveProgress) "退出播放" else "切换播放",
+                reasonEn = if (saveProgress) "Playback exited" else "Switched media"
+            )
         }
         subtitleLoadGen.incrementAndGet()
         isPrepared = false
