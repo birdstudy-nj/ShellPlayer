@@ -33,6 +33,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -47,7 +48,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val RESUME_WARMUP_PLAY_MS = 3_000L
         const val DOUBLE_BACK_INTERVAL_MS = 2_500L
-        // 顶部第二行 Debug 排错信息总开关（稳定后改为 false 即可隐藏）
+        // 顶部双行 Debug 排错信息总开关（排查完成后改为 false 即可一键隐藏）
         const val DEBUG_TELEMETRY_ENABLED = true
     }
 
@@ -133,7 +134,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var topTelemetryContainer: LinearLayout
     private lateinit var topTelemetryBar: TextView
     private lateinit var topClockText: TextView
-    private lateinit var topDebugBar: TextView
+    private lateinit var topDebugBar1: TextView
+    private lateinit var topDebugBar2: TextView
     private val clockFmt = SimpleDateFormat("HH:mm", Locale.US)
     private lateinit var alertBanner: TextView
     private lateinit var seekPreviewBox: LinearLayout
@@ -181,7 +183,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var syncStatusTextView: TextView? = null
     private var syncAccelTextView: TextView? = null
 
-    // 顶/底栏显隐、延迟续播状态机与 Debug 排错指标
+    // 顶/底栏显隐、延迟续播状态机与双行 Debug 排错指标
     private var topBarSource: TopBarSource = TopBarSource.NONE
     private var awaitingSeekResume: Boolean = false
     private var seekCommitTimeMs: Long = 0L
@@ -197,6 +199,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var systemSubDisabledForSession: Boolean = false
     private var seekCompleteCount: Int = 0
     private var lastInfoWhat: Int = 0
+    private var lastObservedPosMs: Int = -1
+    private var lastPosChangeTimeMs: Long = 0L
+    private val debugEventsLock = Any()
+    private val debugEvents = ArrayDeque<String>()
 
     // 播放器状态
     private var mediaPlayer: MediaPlayer? = null
@@ -361,6 +367,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 val playing = try { mp.isPlaying } catch (_: Exception) { false }
 
                 if (pos >= 0) {
+                    val now = System.currentTimeMillis()
+                    if (!playing || pos != lastObservedPosMs) {
+                        lastObservedPosMs = pos
+                        lastPosChangeTimeMs = now
+                    }
+
                     handleDelayedResumeTick(mp, pos, playing)
 
                     if (!isSeekPreviewing) {
@@ -374,7 +386,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
                     }
 
-                    val now = System.currentTimeMillis()
                     val canSaveProgress = resumeState != ResumeState.WAIT_PLAY_3S &&
                         resumeState != ResumeState.SEEKING
                     if (playing && canSaveProgress && now - lastProgressSaveMs >= 10_000) {
@@ -387,6 +398,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             updateTelemetryText()
             handler.postDelayed(this, 500)
+        }
+    }
+
+    private fun recordDebugEvent(tag: String) {
+        synchronized(debugEventsLock) {
+            debugEvents.addLast(tag)
+            while (debugEvents.size > 10) debugEvents.removeFirst()
+        }
+    }
+
+    private fun snapshotDebugEvents(): String {
+        return synchronized(debugEventsLock) {
+            if (debugEvents.isEmpty()) "-" else debugEvents.joinToString(">")
         }
     }
 
@@ -520,16 +544,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         topMainRow.addView(topClockText)
         topTelemetryContainer.addView(topMainRow)
 
-        topDebugBar = TextView(this).apply {
-            text = "DBG | Init..."
+        topDebugBar1 = TextView(this).apply {
+            text = "DBG1 | Init..."
             textSize = 11f
             setTextColor(Color.parseColor("#B0BEC5"))
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, UiKit.dp(this@PlayerActivity, 3), 0, 0)
             visibility = if (DEBUG_TELEMETRY_ENABLED) View.VISIBLE else View.GONE
         }
-        topTelemetryContainer.addView(topDebugBar)
+        topTelemetryContainer.addView(topDebugBar1)
+
+        topDebugBar2 = TextView(this).apply {
+            text = "DBG2 | Proxy:Init..."
+            textSize = 11f
+            setTextColor(Color.parseColor("#90A4AE"))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, UiKit.dp(this@PlayerActivity, 2), 0, 0)
+            visibility = if (DEBUG_TELEMETRY_ENABLED) View.VISIBLE else View.GONE
+        }
+        topTelemetryContainer.addView(topDebugBar2)
 
         topBarSource = TopBarSource.INITIAL
         rootLayout.addView(topTelemetryContainer)
@@ -549,7 +584,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = UiKit.dp(this@PlayerActivity, if (DEBUG_TELEMETRY_ENABLED) 62 else 46)
+                topMargin = UiKit.dp(this@PlayerActivity, if (DEBUG_TELEMETRY_ENABLED) 82 else 46)
             }
             visibility = View.GONE
         }
@@ -714,6 +749,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // 跳转瞬间恢复全速自适应缓冲
                     AdaptiveCacheProxy.setLowPrefetchMode(false)
                     val target = pendingResumeTargetMs
+                    recordDebugEvent("SK@${MediaFormats.formatDuration(target.toLong())}")
                     seekToPos(target)
                     showAlertBanner(
                         I18n.t(
@@ -740,6 +776,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         resumeSeekBasePosMs = pos
                     } else if (pos - resumeSeekBasePosMs >= 200) {
                         resumeState = ResumeState.DONE
+                        recordDebugEvent("DONE")
                         val notes = mutableListOf(
                             I18n.t(
                                 "已续播至 ${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}",
@@ -765,6 +802,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             resumeState = ResumeState.DONE
             pendingResumeTargetMs = 0
             pendingResumeDelayNote = ""
+            recordDebugEvent("RCAN")
             AdaptiveCacheProxy.setLowPrefetchMode(false)
             mediaPlayer?.let { disableSystemSubtitlesOnce(it) }
         }
@@ -773,7 +811,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun disableSystemSubtitlesOnce(player: MediaPlayer) {
         if (systemSubDisabledForSession) return
         systemSubDisabledForSession = true
-        disableSystemSubtitles(player)
+        val detail = disableSystemSubtitles(player)
+        recordDebugEvent("DS($detail)")
     }
 
     // ==================== 顶/底栏统一显隐控制 ====================
@@ -1744,6 +1783,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         try {
             mediaPlayer?.selectTrack(chosen.mediaPlayerIndex)
             selectedAudioMpIndex = chosen.mediaPlayerIndex
+            recordDebugEvent("AUD(${chosen.mediaPlayerIndex})")
             refreshAudioTracks()
             showAlertBanner(I18n.t("已切换音轨：${chosen.label}", "Audio switched: ${chosen.label}"))
             closeRightPanel()
@@ -1894,6 +1934,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             savedPreview.positionMs > 5_000L &&
             (savedPreview.durationMs <= 0L || savedPreview.positionMs < savedPreview.durationMs - 15_000L)
 
+        recordDebugEvent(if (likelyResume) "OPEN(R)" else "OPEN")
         hudLayout.visibility = View.VISIBLE
         showTopBar(TopBarSource.INITIAL, autoHideMs = 0L)
 
@@ -2339,6 +2380,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
             mp.setOnSeekCompleteListener {
                 seekCompleteCount++
+                recordDebugEvent("SC")
                 updateTelemetryText()
             }
 
@@ -2346,11 +2388,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 lastInfoWhat = what
                 when (what) {
                     MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                        recordDebugEvent("REND")
                         if (resumeState == ResumeState.NONE || resumeState == ResumeState.DONE) {
                             disableSystemSubtitlesOnce(player)
                         }
                     }
                     MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                        recordDebugEvent("B+")
                         if (isRemoteSource) {
                             AdaptiveCacheProxy.reportPlayerBufferingStall()
                         }
@@ -2361,6 +2405,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             handler.removeCallbacks(hideTopBarRunnable)
                         }
                     }
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                        recordDebugEvent("B-")
+                    }
+                    else -> {
+                        recordDebugEvent("I$what")
+                    }
                 }
                 updateTelemetryText()
                 false
@@ -2368,6 +2418,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
             mp.setOnPreparedListener { player ->
                 isPrepared = true
+                recordDebugEvent("PREP")
                 videoWidth = player.videoWidth
                 videoHeight = player.videoHeight
                 applyAspectRatio()
@@ -2395,7 +2446,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
                 // 先干净启动播放，不与 deselectTrack / seekTo 并发撞车
                 player.start()
+                recordDebugEvent("ST")
                 lastProgressSaveMs = System.currentTimeMillis()
+                lastObservedPosMs = 0
+                lastPosChangeTimeMs = lastProgressSaveMs
                 handler.post(tickRunnable)
                 handler.post(subtitleTickRunnable)
 
@@ -2403,6 +2457,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     resumeState = ResumeState.WAIT_PLAY_3S
                     pendingResumeTargetMs = resumeTarget
                     resumeWarmupBasePosMs = -1
+                    recordDebugEvent("W3S")
                     // 等待实播满 3 秒期间保持顶部状态条和排错信息可见
                     hudLayout.visibility = View.VISIBLE
                     showHudWithTimeout(INITIAL_BARS_TIMEOUT_MS)
@@ -2430,6 +2485,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             mp.setOnCompletionListener {
+                recordDebugEvent("EOF")
                 val dur = mp.duration.coerceAtLeast(0).toLong()
                 saveCurrentProgress(0L, dur)
                 if (playlistIndex + 1 < playlist.size) {
@@ -2441,6 +2497,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             mp.setOnErrorListener { _, what, extra ->
+                recordDebugEvent("ERR($what/$extra)")
+                updateTelemetryText()
                 Toast.makeText(
                     this,
                     I18n.t(
@@ -2463,17 +2521,26 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun disableSystemSubtitles(player: MediaPlayer) {
+    private fun disableSystemSubtitles(player: MediaPlayer): String {
+        val actions = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {
                 val subIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
-                if (subIdx >= 0) player.deselectTrack(subIdx)
+                if (subIdx >= 0) {
+                    player.deselectTrack(subIdx)
+                    actions.add("s$subIdx")
+                }
             } catch (_: Throwable) {
+                actions.add("sErr")
             }
             try {
                 val txtIdx = player.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT)
-                if (txtIdx >= 0) player.deselectTrack(txtIdx)
+                if (txtIdx >= 0) {
+                    player.deselectTrack(txtIdx)
+                    actions.add("t$txtIdx")
+                }
             } catch (_: Throwable) {
+                actions.add("tErr")
             }
         } else {
             try {
@@ -2483,12 +2550,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     if (tt == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE ||
                         tt == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
                     ) {
-                        try { player.deselectTrack(i) } catch (_: Throwable) {}
+                        try {
+                            player.deselectTrack(i)
+                            actions.add("k$i")
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
             } catch (_: Throwable) {
+                actions.add("err")
             }
         }
+        return if (actions.isEmpty()) "none" else actions.joinToString(",")
     }
 
     // ==================== 音轨识别（兼容 Android 4.4.2） ====================
@@ -2952,6 +3025,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         isSeekPreviewing = false
         seekPreviewBox.visibility = View.GONE
         if (isPrepared && mp != null) {
+            recordDebugEvent("MSK@${MediaFormats.formatDuration(target.toLong())}")
             seekToPos(target)
         }
         if (hudLayout.visibility == View.VISIBLE) {
@@ -2990,6 +3064,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         if (!isPrepared) return
         if (mp.isPlaying) {
             mp.pause()
+            recordDebugEvent("PAU")
             saveCurrentProgressIfPrepared()
             handler.removeCallbacks(hideHudRunnable)
             hudLayout.visibility = View.VISIBLE
@@ -3001,6 +3076,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             showAlertBanner(I18n.t("已暂停", "Paused"), 3_000L)
         } else {
             mp.start()
+            recordDebugEvent("RES")
             showAlertBanner(I18n.t("继续播放", "Resumed"), 1_500L)
             showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
         }
@@ -3063,11 +3139,26 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         if (DEBUG_TELEMETRY_ENABLED) {
-            topDebugBar.text = buildDebugTelemetryLine()
+            topDebugBar1.text = buildDebugLine1()
+            topDebugBar2.text = buildDebugLine2()
         }
     }
 
-    private fun buildDebugTelemetryLine(): String {
+    private fun selectedTracksSummary(mp: MediaPlayer?): String {
+        if (!isPrepared || mp == null) return "-"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val v = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO) } catch (_: Throwable) { -2 }
+            val a = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) } catch (_: Throwable) { -2 }
+            val s = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) } catch (_: Throwable) { -2 }
+            val t = try { mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) } catch (_: Throwable) { -2 }
+            val subPart = if (t >= 0 && s < 0) "t$t" else "s$s"
+            "v$v/a$a/$subPart"
+        } else {
+            "a$selectedAudioMpIndex(api19)"
+        }
+    }
+
+    private fun buildDebugLine1(): String {
         val mp = mediaPlayer
         val pos = if (isPrepared && mp != null) try { mp.currentPosition } catch (_: Exception) { -1 } else -1
         val playing = if (isPrepared && mp != null) try { mp.isPlaying } catch (_: Exception) { false } else false
@@ -3077,6 +3168,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             playing -> "PLAY"
             else -> "PAUSE"
         }
+
+        val stallSec = if (isPrepared && playing && lastPosChangeTimeMs > 0L) {
+            ((System.currentTimeMillis() - lastPosChangeTimeMs) / 1000L).coerceAtLeast(0L)
+        } else 0L
 
         val targetStr = MediaFormats.formatDuration(pendingResumeTargetMs.toLong())
         val rTag = when (resumeState) {
@@ -3091,11 +3186,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 val elapsed = (System.currentTimeMillis() - resumeSeekIssuedAtMs).coerceAtLeast(0L) / 1000.0
                 String.format(Locale.US, "R:SEEK(%.1fs)->%s", elapsed, targetStr)
             }
-            ResumeState.DONE -> "R:DONE"
+            ResumeState.DONE -> if (pendingResumeTargetMs > 0) "R:DONE($targetStr)" else "R:DONE"
         }
 
-        val proxyDiag = if (isRemoteSource) AdaptiveCacheProxy.debugDiag() else "Local"
-        return "DBG | $rTag | Pos:$posStr[$playTag] | SC:$seekCompleteCount I:$lastInfoWhat | $proxyDiag"
+        val trk = selectedTracksSummary(mp)
+        val ev = snapshotDebugEvents()
+        return "DBG1 | $rTag | Pos:$posStr[$playTag] st:${stallSec}s | Trk:$trk | SC:$seekCompleteCount | Ev:$ev"
+    }
+
+    private fun buildDebugLine2(): String {
+        val proxyDiag = if (isRemoteSource) AdaptiveCacheProxy.debugDiag() else "Local direct"
+        return "DBG2 | $proxyDiag"
     }
 
     private fun saveCurrentProgressIfPrepared() {
@@ -3159,6 +3260,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         systemSubDisabledForSession = false
         seekCompleteCount = 0
         lastInfoWhat = 0
+        lastObservedPosMs = -1
+        lastPosChangeTimeMs = 0L
+        synchronized(debugEventsLock) { debugEvents.clear() }
         liveSniffer = null
         handler.removeCallbacksAndMessages(null)
         mediaPlayer?.apply {
