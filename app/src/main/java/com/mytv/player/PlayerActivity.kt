@@ -66,6 +66,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         EPISODE
     }
 
+    private enum class StyleGroup {
+        GENERAL,
+        CN,
+        EN
+    }
+
     private enum class RowIcon {
         NONE,
         CHECK,
@@ -83,6 +89,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private data class StyleRowHolder(
         val row: LinearLayout,
         val labelView: TextView,
+        val colorSwatch: View,
         val leftArrow: ImageView,
         val valueView: TextView,
         val rightArrow: ImageView
@@ -156,6 +163,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var iconCross: Drawable
 
     private var activePanel: PanelMode = PanelMode.NONE
+    private var activeStyleGroup: StyleGroup = StyleGroup.GENERAL
     private var panelSelectedIndex: Int = 0
     private val panelRows = mutableListOf<LinearLayout>()
     private val styleRowHolders = mutableListOf<StyleRowHolder>()
@@ -191,6 +199,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var userManuallyPickedSubtitle = false
     private var externalSubEntries: List<MediaEntry> = emptyList()
     @Volatile private var staticSubtitleCues: List<SubtitleCue> = emptyList()
+    @Volatile private var staticCuesIsBilingual: Boolean = false
     @Volatile private var liveSniffer: MkvLiveSubtitleSniffer? = null
 
     private var subtitleDelayMs: Long = 0L
@@ -201,19 +210,49 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var syncLastStepMs: Long = 0L
 
     private fun buildPreviewCues(): List<SubtitleCue> {
-        val previewAsAss = isCurrentSubtitleAss() ||
-            (activePanel == PanelMode.SUB_STYLE && panelSelectedIndex == 5 && subtitleSettings.preserveAssStyle)
-        return listOf(
+        val focusingAssScale = activePanel == PanelMode.SUB_STYLE &&
+            activeStyleGroup == StyleGroup.GENERAL &&
+            panelSelectedIndex == 5 &&
+            subtitleSettings.assOverrideMode != AssOverrideMode.OVERRIDE_ALL
+        val previewAsAss = isCurrentSubtitleAss() || focusingAssScale
+
+        val cues = mutableListOf<SubtitleCue>()
+        cues.add(
             SubtitleCue(
                 startMs = 0L,
                 endMs = Long.MAX_VALUE,
                 lines = listOf(
-                    SubtitleLine(listOf(SubtitleSpan(I18n.t("实时字幕预览（中文大）", "Real-time Subtitle Preview"), null, 1.0f))),
-                    SubtitleLine(listOf(SubtitleSpan(I18n.t("Real-time Bilingual Subtitle Preview", "Secondary Line Style Preview"), 0xFFFFE082.toInt(), 0.72f)))
+                    SubtitleLine(
+                        listOf(SubtitleSpan(I18n.t("♪ 实时字幕预览（中文样式）", "♪ Real-time Chinese Preview"), null, 1.0f)),
+                        SubtitleLineRole.CN
+                    ),
+                    SubtitleLine(
+                        listOf(SubtitleSpan("Real-time Bilingual Subtitle Preview", 0xFFFFE082.toInt(), 0.72f)),
+                        SubtitleLineRole.EN
+                    )
                 ),
+                alignTop = false,
                 isAss = previewAsAss
             )
         )
+
+        if (focusingAssScale && subtitleSettings.assOverrideMode == AssOverrideMode.OVERRIDE_BOTTOM) {
+            cues.add(
+                SubtitleCue(
+                    startMs = 0L,
+                    endMs = Long.MAX_VALUE,
+                    lines = listOf(
+                        SubtitleLine(
+                            listOf(SubtitleSpan(I18n.t("顶部 ASS 注释 / 特效预览", "Top ASS Sign / Note Preview"), 0xFF80DEEA.toInt(), 0.85f)),
+                            SubtitleLineRole.CN
+                        )
+                    ),
+                    alignTop = true,
+                    isAss = true
+                )
+            )
+        }
+        return cues
     }
 
     private var capsuleMode = false
@@ -708,7 +747,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun setupRightPanelCard() {
         val screenH = resources.displayMetrics.heightPixels
-        val maxListHeight = (screenH * 0.56f).toInt().coerceAtLeast(UiKit.dp(this, 220))
+        val maxListHeight = (screenH * 0.60f).toInt().coerceAtLeast(UiKit.dp(this, 240))
 
         rightPanelCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -720,7 +759,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 UiKit.dp(this@PlayerActivity, 12)
             )
             layoutParams = FrameLayout.LayoutParams(
-                UiKit.dp(this@PlayerActivity, 320),
+                UiKit.dp(this@PlayerActivity, 340),
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
             ).apply {
@@ -779,6 +818,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         activePanel = mode
+        if (mode == PanelMode.SUB_STYLE) {
+            panelSelectedIndex = 0
+        }
         syncHoldStartMs = 0L
 
         val screenW = resources.displayMetrics.widthPixels
@@ -788,7 +830,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             PanelMode.SUB_SYNC ->
                 (screenW * 0.32f).toInt().coerceIn(UiKit.dp(this, 330), UiKit.dp(this, 440))
             PanelMode.SUB_STYLE ->
-                (screenW * 0.34f).toInt().coerceIn(UiKit.dp(this, 330), UiKit.dp(this, 460))
+                (screenW * 0.36f).toInt().coerceIn(UiKit.dp(this, 350), UiKit.dp(this, 480))
             else ->
                 (screenW * 0.36f).toInt().coerceIn(UiKit.dp(this, 340), UiKit.dp(this, 500))
         }
@@ -998,20 +1040,35 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         panelFooterView.text = I18n.t("短按0.1s · 长按加速 · 确定归零 · 关闭自动记住", "Tap 0.1s · Hold fast · OK reset · Auto-saved")
     }
 
+    // ==================== 分组式字幕样式面板（通用 / 中文 / 英文） ====================
+
     private fun buildSubtitleStylePanel() {
         panelTitleView.text = I18n.t("字幕样式", "Subtitle Style")
         updateStylePanelSubtitleTip()
 
         val arrowPx = UiKit.dp(this, 10)
-        val labels = listOf(
-            I18n.t("文字大小", "Font Size"),
-            I18n.t("垂直位置", "Position"),
-            I18n.t("文字颜色", "Color"),
-            I18n.t("文字描边", "Outline"),
-            I18n.t("文字背景", "Background"),
-            I18n.t("ASS 放大比率", "ASS Scale"),
-            I18n.t("ASS 样式", "ASS Style")
-        )
+        val swatchPx = UiKit.dp(this, 15)
+        val labels = when (activeStyleGroup) {
+            StyleGroup.GENERAL -> listOf(
+                I18n.t("样式分组", "Group"),
+                I18n.t("双语显示", "Bilingual"),
+                I18n.t("垂直位置", "Position"),
+                I18n.t("文字背景", "Background"),
+                I18n.t("ASS 样式", "ASS Mode"),
+                I18n.t("ASS 放大比率", "ASS Scale"),
+                I18n.t("恢复默认样式", "Reset Defaults")
+            )
+            StyleGroup.CN, StyleGroup.EN -> listOf(
+                I18n.t("样式分组", "Group"),
+                I18n.t("文字大小", "Font Size"),
+                I18n.t("字重粗细", "Weight"),
+                I18n.t("文字颜色", "Color"),
+                I18n.t("文字深浅", "Brightness"),
+                I18n.t("边框粗细", "Border"),
+                I18n.t("边框深浅", "Border Depth")
+            )
+        }
+
         labels.forEachIndexed { idx, label ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1029,7 +1086,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 setOnClickListener {
                     panelSelectedIndex = idx
                     updatePanelHighlight()
-                    adjustStyleRow(idx, +1)
+                    adjustStyleRow(idx, +1, fromConfirm = true)
                 }
             }
             val labelTv = TextView(this).apply {
@@ -1043,6 +1100,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             val valBox = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+            }
+            val swatchView = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(swatchPx, swatchPx).apply {
+                    rightMargin = UiKit.dp(this@PlayerActivity, 7)
+                }
+                visibility = View.GONE
             }
             val leftIv = ImageView(this).apply {
                 setImageDrawable(iconArrowLeftBlue)
@@ -1061,17 +1124,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     leftMargin = UiKit.dp(this@PlayerActivity, 6)
                 }
             }
+            valBox.addView(swatchView)
             valBox.addView(leftIv)
             valBox.addView(valTv)
             valBox.addView(rightIv)
             row.addView(valBox)
 
             panelRows.add(row)
-            styleRowHolders.add(StyleRowHolder(row, labelTv, leftIv, valTv, rightIv))
+            styleRowHolders.add(StyleRowHolder(row, labelTv, swatchView, leftIv, valTv, rightIv))
             panelContentBox.addView(row)
         }
         refreshStyleRowValues()
-        panelFooterView.text = I18n.t("上下选项 · 左右实时调节 · 返回关闭", "Up/Down item · Left/Right adjust · Back close")
+        panelFooterView.text = I18n.t(
+            "第1行左右切分组(通用/中文/英文) · 实时生效全局保存",
+            "Row 1 L/R switches Group · Live preview & auto-saved"
+        )
     }
 
     private fun isCurrentSubtitleAss(): Boolean {
@@ -1088,35 +1155,218 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun currentEditingLangStyle(): SubtitleLangStyle {
+        return if (activeStyleGroup == StyleGroup.EN) subtitleSettings.enStyle else subtitleSettings.cnStyle
+    }
+
     private fun isStyleRowDisabled(rowIdx: Int): Boolean {
-        val assPreserveActive = isCurrentSubtitleAss() && subtitleSettings.preserveAssStyle
-        return when (rowIdx) {
-            0, 2 -> assPreserveActive
-            5 -> !subtitleSettings.preserveAssStyle
-            else -> false
+        if (rowIdx == 0) return false
+        return when (activeStyleGroup) {
+            StyleGroup.GENERAL -> {
+                rowIdx == 5 && subtitleSettings.assOverrideMode == AssOverrideMode.OVERRIDE_ALL
+            }
+            StyleGroup.CN, StyleGroup.EN -> {
+                val assPreserveAll = isCurrentSubtitleAss() &&
+                    subtitleSettings.assOverrideMode == AssOverrideMode.PRESERVE_ALL
+                when (rowIdx) {
+                    1, 3, 4 -> assPreserveAll
+                    6 -> currentEditingLangStyle().strokeMode == 0
+                    else -> false
+                }
+            }
         }
     }
 
     private fun updateStylePanelSubtitleTip() {
         panelSubTitleView.visibility = View.VISIBLE
         if (isCurrentSubtitleAss()) {
-            if (subtitleSettings.preserveAssStyle) {
-                panelSubTitleView.setTextColor(UiKit.ACCENT_ORANGE)
-                panelSubTitleView.text = I18n.t(
-                    "当前为 ASS 字幕（保留样式）：请用「ASS 放大比率」整体缩放；如需自定义字号颜色，请将「ASS 样式」改为「统一覆盖」。",
-                    "ASS subtitle (Preserve): use \"ASS Scale\" to resize. Switch \"ASS Style\" to \"Override\" to customize font size & color."
-                )
-            } else {
-                panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
-                panelSubTitleView.text = I18n.t(
-                    "当前为 ASS 字幕（统一覆盖）：按 SRT 方式统一渲染，文字大小与颜色均生效。",
-                    "ASS subtitle (Override): rendered like SRT; font size & color apply globally."
-                )
+            when (subtitleSettings.assOverrideMode) {
+                AssOverrideMode.PRESERVE_ALL -> {
+                    panelSubTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                    panelSubTitleView.text = I18n.t(
+                        "当前为 ASS 字幕（保留全部）：字号与颜色由脚本控制，可在通用里调「ASS 放大比率」，或切换为「仅覆盖底部」。",
+                        "ASS (Preserve All): script controls size/color. Use \"ASS Scale\" or switch to \"Bottom Only\"."
+                    )
+                }
+                AssOverrideMode.OVERRIDE_BOTTOM -> {
+                    panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                    panelSubTitleView.text = I18n.t(
+                        "当前为 ASS 字幕（仅覆盖底部）：底部对白套用中/英自定义样式，顶部注释与屏幕字保留原样式。",
+                        "ASS (Bottom Only): bottom dialogue uses CN/EN styles; top signs/notes keep original style."
+                    )
+                }
+                AssOverrideMode.OVERRIDE_ALL -> {
+                    panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                    panelSubTitleView.text = I18n.t(
+                        "当前为 ASS 字幕（全部覆盖）：所有对白均按中/英自定义样式统一渲染。",
+                        "ASS (Override All): all lines rendered with custom CN/EN styles."
+                    )
+                }
             }
         } else {
             panelSubTitleView.setTextColor(UiKit.ACCENT_GREEN)
-            panelSubTitleView.text = I18n.t("左侧字幕实时预览，调节后全局保存。", "Live preview on screen; saved globally.")
+            panelSubTitleView.text = when (activeStyleGroup) {
+                StyleGroup.GENERAL -> I18n.t("支持双语过滤与位置背景调节；切至「中文/英文」可分别调字号颜色。", "Adjust bilingual filter & layout; switch to CN/EN for font styles.")
+                StyleGroup.CN -> I18n.t("中文主样式（单语字幕也采用此样式），边框颜色随文字自动配深色。", "Chinese / primary style; border auto-matches a deep shade.")
+                StyleGroup.EN -> I18n.t("英文副样式（仅双语字幕生效），边框颜色随文字自动配深色。", "English secondary style (bilingual tracks only); auto-matched border.")
+            }
         }
+    }
+
+    private fun refreshStyleRowValues() {
+        val groupLabel = when (activeStyleGroup) {
+            StyleGroup.GENERAL -> I18n.t("通用", "General")
+            StyleGroup.CN -> I18n.t("中文", "Chinese")
+            StyleGroup.EN -> I18n.t("英文", "English")
+        }
+
+        val values: List<String> = when (activeStyleGroup) {
+            StyleGroup.GENERAL -> listOf(
+                groupLabel,
+                subtitleSettings.bilingualMode.label,
+                I18n.t("距底 ${subtitleSettings.bottomMarginPercent}%", "Bottom ${subtitleSettings.bottomMarginPercent}%"),
+                subtitleSettings.bgLabel(),
+                subtitleSettings.assOverrideMode.label,
+                if (subtitleSettings.assOverrideMode == AssOverrideMode.OVERRIDE_ALL) {
+                    I18n.t("未启用", "Off")
+                } else {
+                    "${subtitleSettings.assScalePercent}%"
+                },
+                I18n.t("按确定重置", "Press OK")
+            )
+            StyleGroup.CN, StyleGroup.EN -> {
+                val ls = currentEditingLangStyle()
+                listOf(
+                    groupLabel,
+                    "${ls.scalePercent}%",
+                    ls.weightLabel(),
+                    ls.colorLabel(),
+                    ls.brightnessLabel(),
+                    ls.strokeLabel(),
+                    if (ls.strokeMode == 0) I18n.t("未启用", "Off") else ls.borderAlphaLabel()
+                )
+            }
+        }
+
+        val isLangTab = activeStyleGroup == StyleGroup.CN || activeStyleGroup == StyleGroup.EN
+        val ls = currentEditingLangStyle()
+
+        styleRowHolders.forEachIndexed { i, holder ->
+            val disabled = isStyleRowDisabled(i)
+            val isResetRow = activeStyleGroup == StyleGroup.GENERAL && i == 6
+            holder.valueView.text = values.getOrElse(i) { "" }
+            holder.row.alpha = if (disabled) 0.45f else 1.0f
+            holder.labelView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.TEXT_PRIMARY)
+            holder.valueView.setTextColor(
+                when {
+                    disabled -> UiKit.TEXT_MUTED
+                    isResetRow -> UiKit.ACCENT_ORANGE
+                    i == 0 -> Color.parseColor("#80D8FF")
+                    else -> UiKit.ACCENT_BLUE
+                }
+            )
+            val arrowVis = if (disabled || isResetRow) View.INVISIBLE else View.VISIBLE
+            holder.leftArrow.visibility = arrowVis
+            holder.rightArrow.visibility = arrowVis
+
+            if (isLangTab && (i == 3 || i == 4)) {
+                holder.colorSwatch.visibility = View.VISIBLE
+                holder.colorSwatch.background = UiKit.roundedBg(
+                    this,
+                    ls.effectiveTextColor(),
+                    4,
+                    if (ls.strokeMode > 0) ls.effectiveBorderColor() else UiKit.BORDER_NORMAL,
+                    2
+                )
+            } else {
+                holder.colorSwatch.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun adjustStyleRow(rowIdx: Int, delta: Int, fromConfirm: Boolean = false) {
+        if (rowIdx == 0) {
+            val all = StyleGroup.values()
+            activeStyleGroup = all[(activeStyleGroup.ordinal + delta + all.size) % all.size]
+            panelSelectedIndex = 0
+            rebuildRightPanelContent()
+            renderSubtitlesNow()
+            return
+        }
+        if (isStyleRowDisabled(rowIdx)) return
+
+        when (activeStyleGroup) {
+            StyleGroup.GENERAL -> {
+                when (rowIdx) {
+                    1 -> {
+                        val all = BilingualDisplayMode.values()
+                        val next = all[(subtitleSettings.bilingualMode.ordinal + delta + all.size) % all.size]
+                        applySubtitleSettings(subtitleSettings.copy(bilingualMode = next))
+                    }
+                    2 -> applySubtitleSettings(
+                        subtitleSettings.copy(bottomMarginPercent = (subtitleSettings.bottomMarginPercent + delta * 2).coerceIn(2, 45))
+                    )
+                    3 -> {
+                        val len = SubtitleSettings.BG_LABELS_ZH.size
+                        applySubtitleSettings(subtitleSettings.copy(bgMode = (subtitleSettings.bgMode + delta + len) % len))
+                    }
+                    4 -> {
+                        val all = AssOverrideMode.values()
+                        val next = all[(subtitleSettings.assOverrideMode.ordinal + delta + all.size) % all.size]
+                        applySubtitleSettings(subtitleSettings.copy(assOverrideMode = next))
+                    }
+                    5 -> applySubtitleSettings(
+                        subtitleSettings.copy(assScalePercent = (subtitleSettings.assScalePercent + delta * 10).coerceIn(60, 200))
+                    )
+                    6 -> {
+                        if (fromConfirm) {
+                            applySubtitleSettings(SubtitleSettings.defaults())
+                            showAlertBanner(I18n.t("已恢复默认字幕样式", "Subtitle style reset to defaults"), 2_000L)
+                        } else {
+                            return
+                        }
+                    }
+                }
+            }
+            StyleGroup.CN, StyleGroup.EN -> {
+                val cur = currentEditingLangStyle()
+                val updated = when (rowIdx) {
+                    1 -> cur.copy(scalePercent = (cur.scalePercent + delta * 10).coerceIn(60, 200))
+                    2 -> {
+                        val len = SubtitleLangStyle.WEIGHT_LABELS_ZH.size
+                        cur.copy(weightIndex = (cur.weightIndex + delta + len) % len)
+                    }
+                    3 -> {
+                        val len = SubtitleLangStyle.COLOR_VALUES.size
+                        cur.copy(colorIndex = (cur.colorIndex + delta + len) % len)
+                    }
+                    4 -> {
+                        val len = SubtitleLangStyle.BRIGHTNESS_FACTORS.size
+                        cur.copy(brightnessIndex = (cur.brightnessIndex + delta + len) % len)
+                    }
+                    5 -> {
+                        val len = SubtitleLangStyle.STROKE_LABELS_ZH.size
+                        cur.copy(strokeMode = (cur.strokeMode + delta + len) % len)
+                    }
+                    6 -> {
+                        val len = SubtitleLangStyle.BORDER_ALPHA_VALUES.size
+                        cur.copy(borderAlphaIndex = (cur.borderAlphaIndex + delta + len) % len)
+                    }
+                    else -> cur
+                }
+                if (activeStyleGroup == StyleGroup.CN) {
+                    applySubtitleSettings(subtitleSettings.copy(cnStyle = updated))
+                } else {
+                    applySubtitleSettings(subtitleSettings.copy(enStyle = updated))
+                }
+            }
+        }
+
+        refreshStyleRowValues()
+        if (activePanel == PanelMode.SUB_STYLE) {
+            updateStylePanelSubtitleTip()
+        }
+        renderSubtitlesNow()
     }
 
     private fun buildAudioPanel() {
@@ -1300,61 +1550,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 panelScrollView.smoothScrollTo(0, bottom - visH)
             }
         }
-    }
-
-    private fun refreshStyleRowValues() {
-        val values = listOf(
-            "${subtitleSettings.scalePercent}%",
-            I18n.t("距底 ${subtitleSettings.bottomMarginPercent}%", "Bottom ${subtitleSettings.bottomMarginPercent}%"),
-            subtitleSettings.colorLabel(),
-            subtitleSettings.strokeLabel(),
-            subtitleSettings.bgLabel(),
-            if (subtitleSettings.preserveAssStyle) "${subtitleSettings.assScalePercent}%" else I18n.t("未启用", "Off"),
-            if (subtitleSettings.preserveAssStyle) I18n.t("保留大小颜色", "Preserve") else I18n.t("统一覆盖", "Override")
-        )
-        styleRowHolders.forEachIndexed { i, holder ->
-            val disabled = isStyleRowDisabled(i)
-            holder.valueView.text = values.getOrElse(i) { "" }
-            holder.row.alpha = if (disabled) 0.45f else 1.0f
-            holder.labelView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.TEXT_PRIMARY)
-            holder.valueView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.ACCENT_BLUE)
-            val arrowVis = if (disabled) View.INVISIBLE else View.VISIBLE
-            holder.leftArrow.visibility = arrowVis
-            holder.rightArrow.visibility = arrowVis
-        }
-    }
-
-    private fun adjustStyleRow(rowIdx: Int, delta: Int) {
-        if (isStyleRowDisabled(rowIdx)) return
-        when (rowIdx) {
-            0 -> applySubtitleSettings(
-                subtitleSettings.copy(scalePercent = (subtitleSettings.scalePercent + delta * 10).coerceIn(60, 200))
-            )
-            1 -> applySubtitleSettings(
-                subtitleSettings.copy(bottomMarginPercent = (subtitleSettings.bottomMarginPercent + delta * 2).coerceIn(2, 45))
-            )
-            2 -> {
-                val len = SubtitleSettings.COLOR_VALUES.size
-                applySubtitleSettings(subtitleSettings.copy(colorIndex = (subtitleSettings.colorIndex + delta + len) % len))
-            }
-            3 -> {
-                val len = SubtitleSettings.STROKE_LABELS.size
-                applySubtitleSettings(subtitleSettings.copy(strokeMode = (subtitleSettings.strokeMode + delta + len) % len))
-            }
-            4 -> {
-                val len = SubtitleSettings.BG_LABELS.size
-                applySubtitleSettings(subtitleSettings.copy(bgMode = (subtitleSettings.bgMode + delta + len) % len))
-            }
-            5 -> applySubtitleSettings(
-                subtitleSettings.copy(assScalePercent = (subtitleSettings.assScalePercent + delta * 10).coerceIn(60, 200))
-            )
-            6 -> applySubtitleSettings(subtitleSettings.copy(preserveAssStyle = !subtitleSettings.preserveAssStyle))
-        }
-        refreshStyleRowValues()
-        if (activePanel == PanelMode.SUB_STYLE) {
-            updateStylePanelSubtitleTip()
-        }
-        renderSubtitlesNow()
     }
 
     private fun handleSyncKeyStep(direction: Int, repeatCount: Int) {
@@ -1551,10 +1746,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         activeSubtitleOption = subtitleOptions.first()
         userManuallyPickedSubtitle = false
         staticSubtitleCues = emptyList()
+        staticCuesIsBilingual = false
         liveSniffer = null
         subtitleDelayMs = 0L
         subtitleLoadingNote = ""
-        subtitleOverlay.updateCues(emptyList())
+        subtitleOverlay.updateCues(emptyList(), false)
 
         titleText.text = fileName
         subTrackBtn.text = I18n.t("字幕选择", "Subtitles")
@@ -1783,10 +1979,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         when (option.kind) {
             SubtitleSourceKind.OFF -> {
                 staticSubtitleCues = emptyList()
-                subtitleOverlay.updateCues(emptyList())
+                staticCuesIsBilingual = false
+                subtitleOverlay.updateCues(emptyList(), false)
             }
             SubtitleSourceKind.EXTERNAL -> {
                 staticSubtitleCues = emptyList()
+                staticCuesIsBilingual = false
                 subtitleLoadingNote = I18n.t("加载外挂字幕...", "Loading subtitle...")
                 val path = option.externalPath
                 val name = option.externalName
@@ -1801,8 +1999,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         } else {
                             SrtParser.parse(text)
                         }
+                        val bilingual = SubtitleTextHelper.isBilingualCues(cues)
                         if (subtitleLoadGen.get() == gen) {
                             staticSubtitleCues = cues
+                            staticCuesIsBilingual = bilingual
                             runOnUiThread {
                                 subtitleLoadingNote = ""
                                 updateSubtitleButtonLabel()
@@ -1829,6 +2029,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             SubtitleSourceKind.EMBEDDED_LOCAL -> {
                 val track = option.embeddedTrack ?: return
                 staticSubtitleCues = emptyList()
+                staticCuesIsBilingual = false
                 subtitleLoadingNote = I18n.t("高速提取内嵌字幕...", "Extracting embedded subtitle...")
                 val curPath = filePath
                 val curName = fileName
@@ -1848,8 +2049,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                                 isCancelled = { subtitleLoadGen.get() != gen || isFinishing }
                             )
                         }
+                        val bilingual = SubtitleTextHelper.isBilingualCues(cues)
                         if (subtitleLoadGen.get() == gen) {
                             staticSubtitleCues = cues
+                            staticCuesIsBilingual = bilingual
                             runOnUiThread {
                                 subtitleLoadingNote = ""
                                 updateSubtitleButtonLabel()
@@ -1875,6 +2078,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
                 staticSubtitleCues = emptyList()
+                staticCuesIsBilingual = false
                 if (manual) {
                     showAlertBanner(I18n.t("已切换流式内嵌字幕（随缓冲实时提取）", "Live embedded subtitle enabled"))
                 }
@@ -1906,7 +2110,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val allowPreview = activePanel == PanelMode.SUB_STYLE
 
         if (activeSubtitleOption.kind == SubtitleSourceKind.OFF) {
-            subtitleOverlay.updateCues(if (allowPreview) buildPreviewCues() else emptyList())
+            if (allowPreview) {
+                subtitleOverlay.updateCues(buildPreviewCues(), isBilingualTrack = true)
+            } else {
+                subtitleOverlay.updateCues(emptyList(), isBilingualTrack = false)
+            }
             return
         }
 
@@ -1917,21 +2125,26 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         val queryMs = posMs - subtitleDelayMs
 
+        var isBilingual = false
         val active: List<SubtitleCue> = when (activeSubtitleOption.kind) {
             SubtitleSourceKind.EXTERNAL, SubtitleSourceKind.EMBEDDED_LOCAL -> {
+                isBilingual = staticCuesIsBilingual
                 queryStaticCues(staticSubtitleCues, queryMs)
             }
             SubtitleSourceKind.EMBEDDED_SMB_LIVE -> {
                 val tn = activeSubtitleOption.embeddedTrack?.trackNumber ?: -1
-                if (tn > 0) liveSniffer?.queryActiveCues(tn, queryMs).orEmpty() else emptyList()
+                if (tn > 0) {
+                    isBilingual = liveSniffer?.isBilingualTrack(tn) ?: false
+                    liveSniffer?.queryActiveCues(tn, queryMs).orEmpty()
+                } else emptyList()
             }
             else -> emptyList()
         }
 
         if (active.isEmpty() && allowPreview) {
-            subtitleOverlay.updateCues(buildPreviewCues())
+            subtitleOverlay.updateCues(buildPreviewCues(), isBilingualTrack = true)
         } else {
-            subtitleOverlay.updateCues(active)
+            subtitleOverlay.updateCues(active, isBilingualTrack = isBilingual)
         }
     }
 
@@ -1993,7 +2206,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     if (isRemoteSource) {
                         AdaptiveCacheProxy.reportPlayerBufferingStall()
                     }
-                    // 若刚 Seek 完准备隐藏顶部条时又遇到缓冲，取消倒计时，等真正恢复播放再隐
                     if (topBarSource == TopBarSource.SEEK && !isSeekPreviewing) {
                         awaitingSeekResume = true
                         seekCommitTimeMs = System.currentTimeMillis()
@@ -2326,10 +2538,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             true
                         }
                         KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            adjustStyleRow(panelSelectedIndex, -1); true
+                            adjustStyleRow(panelSelectedIndex, -1, fromConfirm = false); true
                         }
-                        KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                            adjustStyleRow(panelSelectedIndex, +1); true
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            adjustStyleRow(panelSelectedIndex, +1, fromConfirm = false); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            adjustStyleRow(panelSelectedIndex, +1, fromConfirm = true); true
                         }
                         else -> true
                     }
