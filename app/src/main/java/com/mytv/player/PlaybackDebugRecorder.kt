@@ -41,10 +41,13 @@ object PlaybackDebugRecorder {
         @Volatile var mediaInfo: String
     ) {
         @Volatile var endedAtMonoMs: Long = -1L
-        @Volatile var endReason: String = ""
+        @Volatile var endReasonZh: String = ""
+        @Volatile var endReasonEn: String = ""
         val lines = mutableListOf<String>()
 
         fun isActive(): Boolean = endedAtMonoMs < 0L
+
+        fun endReason(zh: Boolean): String = if (zh) endReasonZh else endReasonEn
 
         fun elapsedMs(nowMono: Long = SystemClock.elapsedRealtime()): Long {
             val end = if (endedAtMonoMs >= 0L) endedAtMonoMs else nowMono
@@ -85,7 +88,12 @@ object PlaybackDebugRecorder {
                 return
             }
             if (cur != null) {
-                finishSessionLocked(cur, nowMono, "新事件覆盖($trigger)")
+                finishSessionLocked(
+                    cur,
+                    nowMono,
+                    reasonZh = "新事件覆盖($trigger)",
+                    reasonEn = "Superseded by ($trigger)"
+                )
             }
             val s = createSessionLocked(trigger, isManual = false, mediaInfo = mediaInfo, nowMono = nowMono)
             appendLineLocked(s, nowMono, "START", "mode=AUTO trigger=$trigger")
@@ -97,7 +105,12 @@ object PlaybackDebugRecorder {
         synchronized(lock) {
             val cur = activeSession
             if (cur != null) {
-                finishSessionLocked(cur, nowMono, "切换至手动录制")
+                finishSessionLocked(
+                    cur,
+                    nowMono,
+                    reasonZh = "切换至手动录制",
+                    reasonEn = "Switched to manual recording"
+                )
             }
             val s = createSessionLocked(
                 trigger = I18n.t("手动录制", "Manual"),
@@ -114,16 +127,21 @@ object PlaybackDebugRecorder {
         synchronized(lock) {
             val cur = activeSession ?: return false
             if (!cur.isManual) return false
-            finishSessionLocked(cur, nowMono, "手动结束")
+            finishSessionLocked(
+                cur,
+                nowMono,
+                reasonZh = "手动结束",
+                reasonEn = "Stopped manually"
+            )
             return true
         }
     }
 
-    fun stopActiveSession(reason: String) {
+    fun stopActiveSession(reasonZh: String, reasonEn: String = reasonZh) {
         val nowMono = SystemClock.elapsedRealtime()
         synchronized(lock) {
             val cur = activeSession ?: return
-            finishSessionLocked(cur, nowMono, reason)
+            finishSessionLocked(cur, nowMono, reasonZh, reasonEn)
         }
     }
 
@@ -171,7 +189,6 @@ object PlaybackDebugRecorder {
         synchronized(lock) {
             if (activeSession !== cur || !cur.isActive()) return
 
-            // 1. 每 ~1 秒写入一条心跳快照
             if (nowMono - lastHeartbeatMonoMs >= 950L) {
                 lastHeartbeatMonoMs = nowMono
                 val posStr = if (posMs >= 0) MediaFormats.formatDuration(posMs.toLong()) else "--:--"
@@ -185,21 +202,29 @@ object PlaybackDebugRecorder {
                 )
             }
 
-            // 2. 时长安全上限保护
             val elapsed = nowMono - cur.startedAtMonoMs
             if (cur.isManual) {
                 if (elapsed >= MANUAL_MAX_DURATION_MS) {
-                    finishSessionLocked(cur, nowMono, "达到10分钟上限自动结束")
+                    finishSessionLocked(
+                        cur,
+                        nowMono,
+                        reasonZh = "达到10分钟上限自动结束",
+                        reasonEn = "Auto-stopped at 10m limit"
+                    )
                 }
                 return
             }
 
             if (elapsed >= AUTO_MAX_DURATION_MS) {
-                finishSessionLocked(cur, nowMono, "达到60秒上限自动结束(期间未满5秒顺畅播放)")
+                finishSessionLocked(
+                    cur,
+                    nowMono,
+                    reasonZh = "达到60秒上限自动结束(期间未满5秒顺畅播放)",
+                    reasonEn = "Auto-stopped at 60s limit (no 5s smooth playback)"
+                )
                 return
             }
 
-            // 3. 自动录制：检测真实播放进度是否连续顺畅推进满 5 秒
             if (playing && canCountSmoothPlay && posMs > 0) {
                 if (lastTickPosMs < 0) {
                     lastTickPosMs = posMs
@@ -216,15 +241,18 @@ object PlaybackDebugRecorder {
                         lastTickMonoMs = nowMono
                         val smoothMs = nowMono - smoothAnchorMonoMs
                         if (smoothMs >= AUTO_SMOOTH_PLAY_STOP_MS) {
-                            finishSessionLocked(cur, nowMono, "正常播放满5秒自动结束")
+                            finishSessionLocked(
+                                cur,
+                                nowMono,
+                                reasonZh = "正常播放满5秒自动结束",
+                                reasonEn = "Auto-stopped after 5s smooth playback"
+                            )
                         }
                     } else if (deltaPos < 0 || deltaPos > 3_500) {
-                        // 发生跳转，重新计时
                         lastTickPosMs = posMs
                         lastTickMonoMs = nowMono
                         smoothAnchorMonoMs = -1L
                     } else if (deltaWall >= 1_500L) {
-                        // 进度停滞超过 1.5 秒，打断顺畅计时
                         smoothAnchorMonoMs = -1L
                     }
                 }
@@ -298,11 +326,17 @@ object PlaybackDebugRecorder {
         session.lines.add(line)
     }
 
-    private fun finishSessionLocked(session: DebugSession, nowMono: Long, reason: String) {
+    private fun finishSessionLocked(
+        session: DebugSession,
+        nowMono: Long,
+        reasonZh: String,
+        reasonEn: String
+    ) {
         if (!session.isActive()) return
-        appendLineLocked(session, nowMono, "STOP", reason)
+        appendLineLocked(session, nowMono, "STOP", reasonEn)
         session.endedAtMonoMs = nowMono
-        session.endReason = reason
+        session.endReasonZh = reasonZh
+        session.endReasonEn = reasonEn
         if (activeSession === session) {
             activeSession = null
         }
@@ -314,11 +348,15 @@ object PlaybackDebugRecorder {
         return "App=v${BuildConfig.VERSION_NAME} | Device=${Build.MANUFACTURER} ${Build.MODEL} | Android=${Build.VERSION.RELEASE}(API ${Build.VERSION.SDK_INT}) | Heap=${heapMb}MB"
     }
 
-    fun exportAllPlainText(): String {
+    fun exportAllPlainText(zh: Boolean = I18n.isChinese()): String {
         val nowMono = SystemClock.elapsedRealtime()
         val snap = synchronized(lock) {
             sessions.map { s ->
-                val stateStr = if (s.isActive()) "录制中(进行中)" else s.endReason
+                val stateStr = if (s.isActive()) {
+                    if (zh) "录制中(进行中)" else "Recording (Active)"
+                } else {
+                    s.endReason(zh)
+                }
                 val wallStr = wallFmt.format(Date(s.startedAtWallMs))
                 val durSec = s.elapsedMs(nowMono) / 1000.0
                 val header = buildString {
@@ -334,7 +372,8 @@ object PlaybackDebugRecorder {
             }
         }
         if (snap.isEmpty()) {
-            return "ShellPlayer Debug Log\n${buildDeviceInfo()}\n(暂无录制记录)"
+            val emptyMsg = if (zh) "(暂无录制记录)" else "(No diagnostic logs recorded yet)"
+            return "ShellPlayer Debug Log\n${buildDeviceInfo()}\n$emptyMsg"
         }
         return snap.joinToString("\n\n")
     }
@@ -395,7 +434,9 @@ object PlaybackDebugRecorder {
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase(Locale.ROOT)
-            val path = parts[1].substringBefore("?")
+            val rawTarget = parts[1]
+            val path = rawTarget.substringBefore("?")
+            val query = rawTarget.substringAfter("?", "")
 
             while (true) {
                 val line = readAsciiLine(input) ?: break
@@ -407,12 +448,18 @@ object PlaybackDebugRecorder {
                 return
             }
 
+            val zh = when {
+                query.contains("lang=en", ignoreCase = true) -> false
+                query.contains("lang=zh", ignoreCase = true) -> true
+                else -> I18n.isChinese()
+            }
+
             when (path) {
                 "/", "/debug" -> {
-                    sendResponse(output, "200 OK", "text/html; charset=utf-8", renderDebugHtml())
+                    sendResponse(output, "200 OK", "text/html; charset=utf-8", renderDebugHtml(zh))
                 }
                 "/debug.txt" -> {
-                    val txt = exportAllPlainText()
+                    val txt = exportAllPlainText(zh)
                     sendResponse(
                         output,
                         "200 OK",
@@ -476,28 +523,45 @@ object PlaybackDebugRecorder {
         return sb.toString()
     }
 
-    private fun renderDebugHtml(): String {
-        val zh = I18n.isChinese()
-        val title = if (zh) "外壳播放器 · 播放诊断日志" else "ShellPlayer · Playback Debug Logs"
+    private fun renderDebugHtml(zh: Boolean): String {
+        val htmlLang = if (zh) "zh-CN" else "en"
+        val curLangParam = if (zh) "zh" else "en"
+        val altLangHref = if (zh) "/debug?lang=en" else "/debug?lang=zh"
+        val altLangLabel = if (zh) "English" else "中文"
+
+        val title = if (zh) "外壳播放器 · 播放诊断日志" else "ShellPlayer · Playback Diagnostics"
         val btnCopy = if (zh) "一键复制全部日志" else "Copy All Logs"
         val btnDownload = if (zh) "下载 .txt" else "Download .txt"
         val btnRefresh = if (zh) "刷新" else "Refresh"
-        val copiedMsg = if (zh) "已复制到剪贴板，直接粘贴发送即可！" else "Copied to clipboard!"
-        val copyFailMsg = if (zh) "自动复制受限，请长按下方日志全选复制。" else "Auto copy blocked; please select and copy below."
-        val tipTxt = if (zh) "可将复制的日志发送给开发者，快速定位黑屏、卡顿或 Seek 异常原因。" else "Share the copied log to troubleshoot freezes, black screen, or seek issues."
+        val copiedMsg = if (zh) "已复制到剪贴板，直接粘贴发送即可！" else "Copied to clipboard! Paste to share."
+        val copyFailMsg = if (zh) "自动复制受限，请长按下方日志全选复制。" else "Auto-copy blocked; please select and copy the log below."
+        val tipTxt = if (zh) {
+            "可将复制的日志发送给开发者，快速定位黑屏、卡顿或 Seek 异常原因。"
+        } else {
+            "Share these diagnostic logs to troubleshoot black screens, stalls, or seek issues."
+        }
+        val logSectionTitle = if (zh) "诊断时间轴（最新记录在前）" else "Diagnostic Timeline (Newest First)"
 
-        val allText = exportAllPlainText()
+        val allText = exportAllPlainText(zh)
         val escapedAll = escapeHtml(allText)
         val snap = statusSnapshot()
         val badgeText = if (snap.isRecording) {
-            if (zh) "● 正在录制 (${snap.activeTrigger} · ${snap.activeElapsedSec}s)" else "● Recording (${snap.activeTrigger} · ${snap.activeElapsedSec}s)"
+            if (zh) {
+                "● 正在录制 (${snap.activeTrigger} · ${snap.activeElapsedSec}s)"
+            } else {
+                "● Recording (${snap.activeTrigger} · ${snap.activeElapsedSec}s)"
+            }
         } else {
-            if (zh) "共保存 ${snap.totalSessions} 段记录" else "${snap.totalSessions} session(s) saved"
+            if (zh) {
+                "共保存 ${snap.totalSessions} 段记录"
+            } else {
+                "${snap.totalSessions} session(s) saved"
+            }
         }
 
         return """
 <!DOCTYPE html>
-<html lang="${if (zh) "zh-CN" else "en"}">
+<html lang="$htmlLang">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -505,29 +569,36 @@ object PlaybackDebugRecorder {
 <style>
 body{background:#0f1115;color:#f5f7fa;font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:14px}
 .card{background:#1b1f27;border:1px solid #2a303c;border-radius:10px;padding:14px;margin-bottom:12px}
-h2{margin:0 0 6px;font-size:18px;color:#fff}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+h2{margin:0;font-size:18px;color:#fff}
+a.lang{flex:0 0 auto;padding:5px 10px;border-radius:6px;border:1px solid #334155;background:#12161f;color:#90caf9;font-size:12px;text-decoration:none}
 .meta{font-size:12px;color:#9aa4b2;margin-bottom:10px;word-break:break-all}
 .badge{display:inline-block;padding:3px 8px;border-radius:4px;font-size:12px;background:${if (snap.isRecording) "#2e7d32" else "#26354d"};color:#fff;margin-bottom:8px}
 .row{display:flex;gap:8px;flex-wrap:wrap}
 button,a.btn{flex:1;min-width:96px;text-align:center;text-decoration:none;padding:10px 12px;border:none;border-radius:6px;font-size:14px;color:#fff;background:#2979ff;cursor:pointer;box-sizing:border-box}
 button.sec,a.sec{background:#2a3444}
 #toast{margin-top:8px;font-size:13px;color:#80cbc4;min-height:18px}
+.sec-title{font-size:13px;color:#9aa4b2;margin:0 0 8px}
 pre{margin:0;padding:12px;background:#101319;border:1px solid #252b36;border-radius:8px;color:#cfd8dc;font-size:11.5px;line-height:1.45;overflow-x:auto;white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>$title</h2>
+  <div class="hdr">
+    <h2>$title</h2>
+    <a class="lang" href="$altLangHref">$altLangLabel</a>
+  </div>
   <div class="badge">${escapeHtml(badgeText)}</div>
   <div class="meta">${escapeHtml(buildDeviceInfo())}</div>
   <div class="row">
     <button onclick="copyAll()">$btnCopy</button>
-    <a class="btn sec" href="/debug.txt">$btnDownload</a>
+    <a class="btn sec" href="/debug.txt?lang=$curLangParam">$btnDownload</a>
     <button class="sec" onclick="location.reload()">$btnRefresh</button>
   </div>
   <div id="toast">$tipTxt</div>
 </div>
 <div class="card">
+  <div class="sec-title">$logSectionTitle</div>
   <pre id="logBox">$escapedAll</pre>
 </div>
 <script>
