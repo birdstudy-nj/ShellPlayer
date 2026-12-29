@@ -3475,10 +3475,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun releaseAll(saveProgress: Boolean) {
         if (saveProgress) saveCurrentProgressIfPrepared()
         if (PlaybackDebugRecorder.isRecording()) {
-            PlaybackDebugRecorder.stopActiveSession(
-                reasonZh = if (saveProgress) "退出播放" else "切换播放",
-                reasonEn = if (saveProgress) "Playback exited" else "Switched media"
-            )
+            PlaybackDebugRecorder.stopActiveSession(if (saveProgress) "退出播放" else "切换播放")
         }
         subtitleLoadGen.incrementAndGet()
         isPrepared = false
