@@ -47,6 +47,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val SEEK_RESUME_STAY_MS = 2_000L
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val RESUME_WARMUP_PLAY_MS = 3_000L
+        const val STALL_AUTORECOVER_MS = 12_000L
+        const val STALL_AUTORECOVER_COOLDOWN_MS = 12_000L
+        const val STALL_AUTORECOVER_MAX_RETRIES = 2
         const val DOUBLE_BACK_INTERVAL_MS = 2_500L
         // 顶部双行 Debug 排错信息总开关（排查完成后改为 false 即可一键隐藏）
         const val DEBUG_TELEMETRY_ENABLED = true
@@ -183,7 +186,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var syncStatusTextView: TextView? = null
     private var syncAccelTextView: TextView? = null
 
-    // 顶/底栏显隐、延迟续播状态机与双行 Debug 排错指标
+    // 顶/底栏显隐、延迟续播状态机、解码卡死自救与双行 Debug 排错指标
     private var topBarSource: TopBarSource = TopBarSource.NONE
     private var awaitingSeekResume: Boolean = false
     private var seekCommitTimeMs: Long = 0L
@@ -201,6 +204,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var lastInfoWhat: Int = 0
     private var lastObservedPosMs: Int = -1
     private var lastPosChangeTimeMs: Long = 0L
+    private var stallStartDeliveredBytes: Long = 0L
+    private var lastAutoRecoverMs: Long = 0L
+    private var autoRecoverAttempts: Int = 0
+    private var autoRecoverAnchorPosMs: Int = -1
     private val debugEventsLock = Any()
     private val debugEvents = ArrayDeque<String>()
 
@@ -369,11 +376,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (pos >= 0) {
                     val now = System.currentTimeMillis()
                     if (!playing || pos != lastObservedPosMs) {
+                        if (playing && autoRecoverAnchorPosMs >= 0 && kotlin.math.abs(pos - autoRecoverAnchorPosMs) >= 1_500) {
+                            autoRecoverAttempts = 0
+                            autoRecoverAnchorPosMs = pos
+                        } else if (autoRecoverAnchorPosMs < 0 && pos > 0) {
+                            autoRecoverAnchorPosMs = pos
+                        }
                         lastObservedPosMs = pos
                         lastPosChangeTimeMs = now
+                        stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
                     }
 
                     handleDelayedResumeTick(mp, pos, playing)
+                    checkDecoderStallAutoRecover(mp, pos, dur, playing, now)
 
                     if (!isSeekPreviewing) {
                         seekBar.progress = pos
@@ -732,7 +747,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         setContentView(rootLayout)
     }
 
-    // ==================== 延迟 3 秒安全续播状态机 ====================
+    // ==================== 延迟 3 秒安全续播 & 解码卡死自救 ====================
 
     private fun handleDelayedResumeTick(mp: MediaPlayer, pos: Int, playing: Boolean) {
         when (resumeState) {
@@ -743,9 +758,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
                 val playedMs = (pos - resumeWarmupBasePosMs).coerceAtLeast(0)
                 if (pos >= RESUME_WARMUP_PLAY_MS && playedMs >= 2_400) {
+                    val now = System.currentTimeMillis()
                     resumeState = ResumeState.SEEKING
-                    resumeSeekIssuedAtMs = System.currentTimeMillis()
+                    resumeSeekIssuedAtMs = now
                     resumeSeekBasePosMs = -1
+                    lastPosChangeTimeMs = now
+                    stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+                    autoRecoverAttempts = 0
                     // 跳转瞬间恢复全速自适应缓冲
                     AdaptiveCacheProxy.setLowPrefetchMode(false)
                     val target = pendingResumeTargetMs
@@ -761,7 +780,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
                         showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
                         awaitingSeekResume = true
-                        seekCommitTimeMs = System.currentTimeMillis()
+                        seekCommitTimeMs = now
                         seekResumeLastPos = -1
                     }
                 }
@@ -794,6 +813,65 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
 
             else -> Unit
+        }
+    }
+
+    /**
+     * 解码器缓冲水位死锁自救：
+     * 若播放态下进度停滞 >= 12 秒，且代理层仍在持续吞流（>= 4MB）或已有充足缓存（>= 2MB），
+     * 说明并非断网而是系统解码管道卡死，自动用 SEEK_NEXT_SYNC 向前微调跳过故障关键帧。
+     */
+    private fun checkDecoderStallAutoRecover(
+        mp: MediaPlayer,
+        pos: Int,
+        dur: Int,
+        playing: Boolean,
+        now: Long
+    ) {
+        if (!playing || isSeekPreviewing || dur <= 5_000) return
+        if (resumeState == ResumeState.WAIT_PLAY_3S) return
+        if (autoRecoverAttempts >= STALL_AUTORECOVER_MAX_RETRIES) return
+        if (lastPosChangeTimeMs <= 0L || now - lastPosChangeTimeMs < STALL_AUTORECOVER_MS) return
+        if (now - lastAutoRecoverMs < STALL_AUTORECOVER_COOLDOWN_MS) return
+        if (resumeState == ResumeState.SEEKING && now - resumeSeekIssuedAtMs < STALL_AUTORECOVER_MS) return
+
+        if (isRemoteSource) {
+            val deliveredSinceStall = (AdaptiveCacheProxy.totalDeliveredBytes() - stallStartDeliveredBytes).coerceAtLeast(0L)
+            val bufferedNow = AdaptiveCacheProxy.currentStats()?.bufferedBytes ?: 0L
+            if (deliveredSinceStall < 4L * 1024 * 1024 && bufferedNow < 2L * 1024 * 1024) {
+                return
+            }
+        }
+
+        autoRecoverAttempts++
+        lastAutoRecoverMs = now
+        lastPosChangeTimeMs = now
+        autoRecoverAnchorPosMs = pos
+        stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+
+        val maxTarget = (dur - 1_000).coerceAtLeast(0)
+        val target = if (resumeState == ResumeState.SEEKING && pendingResumeTargetMs > 0) {
+            (pendingResumeTargetMs + autoRecoverAttempts * 2_000).coerceIn(0, maxTarget)
+        } else {
+            val step = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                1_000 * autoRecoverAttempts
+            } else {
+                4_000 * autoRecoverAttempts
+            }
+            (pos + step).coerceIn(0, maxTarget)
+        }
+
+        recordDebugEvent("NUDGE#$autoRecoverAttempts")
+        seekToPos(target, preferNextSync = true)
+        showAlertBanner(
+            I18n.t("检测到解码卡顿，已自动微调恢复...", "Decoder stall detected, auto-recovering..."),
+            2_500L
+        )
+        if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+            showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
+            awaitingSeekResume = true
+            seekCommitTimeMs = now
+            seekResumeLastPos = -1
         }
     }
 
@@ -2447,9 +2525,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // 先干净启动播放，不与 deselectTrack / seekTo 并发撞车
                 player.start()
                 recordDebugEvent("ST")
-                lastProgressSaveMs = System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                lastProgressSaveMs = now
                 lastObservedPosMs = 0
-                lastPosChangeTimeMs = lastProgressSaveMs
+                lastPosChangeTimeMs = now
+                stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
                 handler.post(tickRunnable)
                 handler.post(subtitleTickRunnable)
 
@@ -3022,9 +3102,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val mp = mediaPlayer
         val dur = mp?.duration?.coerceAtLeast(0) ?: 0
         val target = (seekBasePosMs + seekAccumDeltaMs).coerceIn(0, dur)
+        val now = System.currentTimeMillis()
         isSeekPreviewing = false
         seekPreviewBox.visibility = View.GONE
         if (isPrepared && mp != null) {
+            autoRecoverAttempts = 0
+            lastPosChangeTimeMs = now
+            stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
             recordDebugEvent("MSK@${MediaFormats.formatDuration(target.toLong())}")
             seekToPos(target)
         }
@@ -3036,7 +3120,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             handler.removeCallbacks(hideTopBarRunnable)
             if (playing) {
                 awaitingSeekResume = true
-                seekCommitTimeMs = System.currentTimeMillis()
+                seekCommitTimeMs = now
                 seekResumeLastPos = -1
             } else {
                 awaitingSeekResume = false
@@ -3077,16 +3161,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         } else {
             mp.start()
             recordDebugEvent("RES")
+            lastPosChangeTimeMs = System.currentTimeMillis()
+            stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
             showAlertBanner(I18n.t("继续播放", "Resumed"), 1_500L)
             showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
         }
     }
 
-    private fun seekToPos(targetMs: Int) {
+    private fun seekToPos(targetMs: Int, preferNextSync: Boolean = false) {
         val mp = mediaPlayer ?: return
         if (!isPrepared) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            mp.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC)
+            val mode = if (preferNextSync) {
+                MediaPlayer.SEEK_NEXT_SYNC
+            } else {
+                MediaPlayer.SEEK_PREVIOUS_SYNC
+            }
+            mp.seekTo(targetMs.toLong(), mode)
         } else {
             mp.seekTo(targetMs)
         }
@@ -3262,6 +3353,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         lastInfoWhat = 0
         lastObservedPosMs = -1
         lastPosChangeTimeMs = 0L
+        stallStartDeliveredBytes = 0L
+        lastAutoRecoverMs = 0L
+        autoRecoverAttempts = 0
+        autoRecoverAnchorPosMs = -1
         synchronized(debugEventsLock) { debugEvents.clear() }
         liveSniffer = null
         handler.removeCallbacksAndMessages(null)
