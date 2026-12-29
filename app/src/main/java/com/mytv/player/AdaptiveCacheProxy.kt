@@ -102,6 +102,10 @@ object AdaptiveCacheProxy {
         )
         activeSession = session
         session.startPrefetch()
+        PlaybackDebugRecorder.log(
+            "PROXY_START",
+            "len=${fileLength / (1024L * 1024L)}M T1=${t1Mb}M T2=${t2Mb}M T3=${t3Mb}M lp=$initialLowPrefetch"
+        )
         val encoded = try {
             URLEncoder.encode(fileName, "UTF-8")
         } catch (_: Exception) {
@@ -422,6 +426,7 @@ object AdaptiveCacheProxy {
                 if (lowPrefetchMode != enabled) {
                     lowPrefetchMode = enabled
                     lock.notifyAll()
+                    PlaybackDebugRecorder.log("PROXY_LP", "enabled=$enabled")
                 }
             }
         }
@@ -446,6 +451,7 @@ object AdaptiveCacheProxy {
                 httpHistory.addLast(tag)
                 while (httpHistory.size > 4) httpHistory.removeFirst()
             }
+            PlaybackDebugRecorder.log("HTTP", "$method $statusCode @${mb}M${if (isTail) " [TAIL]" else ""}")
         }
 
         fun recordClientDelivered(bytes: Int) {
@@ -547,6 +553,10 @@ object AdaptiveCacheProxy {
                     if (fetchingOther || targetChunk != prevCursor || forcePreempt) {
                         seekGeneration++
                         lastSeekTimeMs = System.currentTimeMillis()
+                        PlaybackDebugRecorder.log(
+                            "PROXY_PREEMPT",
+                            "gen=$seekGeneration targetC=$targetChunk(${offset / (1024L * 1024L)}M) force=$forcePreempt"
+                        )
                         val curStream = activeFetchStream
                         if (curStream != null) {
                             watchTarget = curStream to seekGeneration
@@ -575,6 +585,7 @@ object AdaptiveCacheProxy {
                         stuck
                     }
                     if (shouldAbort) {
+                        PlaybackDebugRecorder.log("PROXY_ABORT", "timeout=${SOFT_PREEMPT_ABORT_MS}ms gen=$targetGen")
                         streamToWatch.abort()
                     }
                 }, SOFT_PREEMPT_ABORT_MS, TimeUnit.MILLISECONDS)
@@ -800,6 +811,7 @@ object AdaptiveCacheProxy {
                             evictRamIfNeededLocked()
                             if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                         }
+                        PlaybackDebugRecorder.log("PROXY_OOM", "shrunkMaxChunks=$maxChunks")
                         emitAlert(
                             I18n.t(
                                 "内存占用过高，已自动安全缩减纯内存缓存至 ${maxChunks / 2}MB",
@@ -824,6 +836,7 @@ object AdaptiveCacheProxy {
                                     if (seekGeneration != mySeekGen) {
                                         if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                                         streamReuseCount.incrementAndGet()
+                                        PlaybackDebugRecorder.log("PROXY_REUSE", "count=${streamReuseCount.get()} stage=open")
                                         0
                                     } else {
                                         activeFetchStream = opened
@@ -839,6 +852,7 @@ object AdaptiveCacheProxy {
                                 if (seekGeneration != mySeekGen) {
                                     if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                                     streamReuseCount.incrementAndGet()
+                                    PlaybackDebugRecorder.log("PROXY_REUSE", "count=${streamReuseCount.get()} stage=pre")
                                     false
                                 } else {
                                     activeFetchStream = stream
@@ -863,6 +877,7 @@ object AdaptiveCacheProxy {
                                     activeFetchGen = -1L
                                 }
                                 streamReuseCount.incrementAndGet()
+                                PlaybackDebugRecorder.log("PROXY_REUSE", "count=${streamReuseCount.get()} stage=seek")
                                 false
                             } else {
                                 activeChunkIdx = targetChunk
@@ -932,6 +947,7 @@ object AdaptiveCacheProxy {
                             } else {
                                 // 软抢占成功：保留已建立的 SMB/远端连接，下一轮直接 seek() 复用
                                 streamReuseCount.incrementAndGet()
+                                PlaybackDebugRecorder.log("PROXY_REUSE", "count=${streamReuseCount.get()} stage=read")
                             }
                             consecutiveErrors = 0
                             continue
@@ -971,6 +987,7 @@ object AdaptiveCacheProxy {
                         }
 
                         netErrorCount.incrementAndGet()
+                        PlaybackDebugRecorder.log("PROXY_ERR", "chunk=$targetChunk err=${e.javaClass.simpleName}:${e.message}")
                         consecutiveErrors++
                         if (consecutiveErrors == 1) {
                             emitAlert(I18n.t("网络波动，后台正在自动重连...", "Network jitter, reconnecting in background..."))
@@ -1271,6 +1288,7 @@ object AdaptiveCacheProxy {
                     lastUpgradeTimeMs = now
                     if (tier2Chunks > maxChunks + 2) {
                         maxChunks = tier2Chunks
+                        PlaybackDebugRecorder.log("PROXY_TIER", "tier=2 maxMb=$tier2TargetMb reason=$reason")
                         emitAlert(
                             I18n.t(
                                 "检测到网络卡顿，纯内存缓存已扩容至 ${tier2TargetMb}MB",
@@ -1281,6 +1299,7 @@ object AdaptiveCacheProxy {
                     } else if (tier3TargetMb > 0) {
                         val usbDir = resolveWritableUsbDir()
                         if (usbDir != null && switchToUsbTierLocked(usbDir)) {
+                            PlaybackDebugRecorder.log("PROXY_TIER", "tier=3 usbMb=${usbSlotCount / 2} reason=$reason")
                             emitAlert(
                                 I18n.t(
                                     "已自动启用外接 U 盘 ${usbSlotCount / 2}MB 缓存",
@@ -1304,6 +1323,7 @@ object AdaptiveCacheProxy {
                     val usbDir = resolveWritableUsbDir()
                     if (usbDir != null) {
                         if (switchToUsbTierLocked(usbDir)) {
+                            PlaybackDebugRecorder.log("PROXY_TIER", "tier=3 usbMb=${usbSlotCount / 2} reason=$reason")
                             emitAlert(
                                 I18n.t(
                                     "网络持续波动，已切换至外接 U 盘 ${usbSlotCount / 2}MB 缓存（保护内置闪存）",
