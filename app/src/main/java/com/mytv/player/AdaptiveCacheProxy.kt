@@ -16,6 +16,7 @@ import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object AdaptiveCacheProxy {
 
@@ -68,9 +69,11 @@ object AdaptiveCacheProxy {
         fileName: String,
         fileLength: Long,
         sniffer: MkvLiveSubtitleSniffer? = null,
+        initialLowPrefetch: Boolean = false,
         onAlert: (String) -> Unit
     ): String {
         stopCurrentSession()
+        lastHttpExchange = ""
         val p = ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "")
         val settings = AppStore.getSettings(context)
@@ -90,6 +93,7 @@ object AdaptiveCacheProxy {
             tier2TargetMb = t2Mb,
             tier3TargetMb = t3Mb,
             initialSniffer = sniffer,
+            initialLowPrefetch = initialLowPrefetch,
             onAlert = onAlert
         )
         activeSession = session
@@ -100,6 +104,10 @@ object AdaptiveCacheProxy {
             "video.mkv"
         }
         return "http://127.0.0.1:$p/stream/$token/$encoded"
+    }
+
+    fun setLowPrefetchMode(enabled: Boolean) {
+        activeSession?.setLowPrefetchMode(enabled)
     }
 
     fun setLiveSubtitleSniffer(sniffer: MkvLiveSubtitleSniffer?, replayCached: Boolean = true) {
@@ -118,6 +126,8 @@ object AdaptiveCacheProxy {
     fun currentStats(): CacheStats? = activeSession?.snapshotStats()
 
     fun lastHttpDiag(): String = lastHttpExchange
+
+    fun debugDiag(): String = activeSession?.debugDiag() ?: "Proxy:Idle"
 
     private fun parseRangeHeader(rangeHeader: String?, total: Long): RangeParseResult {
         if (rangeHeader.isNullOrBlank()) {
@@ -207,6 +217,7 @@ object AdaptiveCacheProxy {
             val parsedRange = parseRangeHeader(rangeHeader, total)
             if (!parsedRange.valid) {
                 lastHttpExchange = "$method(${rangeHeader ?: ""})->416"
+                session.recordHttpExchange(method, 416, 0L, isTail = false)
                 writeRangeNotSatisfiable(output, total)
                 return
             }
@@ -238,13 +249,18 @@ object AdaptiveCacheProxy {
             output.write(respHeader.toString().toByteArray(Charsets.US_ASCII))
             output.flush()
 
-            if (method == "HEAD") return
+            if (method == "HEAD") {
+                session.recordHttpExchange(method, statusCode, rangeStart, isTail = false)
+                return
+            }
 
             if (session.isTailProbe(rangeStart, contentLen)) {
+                session.recordHttpExchange(method, statusCode, rangeStart, isTail = true)
                 session.serveTailDirectly(rangeStart, contentLen, output)
                 return
             }
 
+            session.recordHttpExchange(method, statusCode, rangeStart, isTail = false)
             attachedSession = session
             myGen = session.activateMainClient(socket, rangeStart)
 
@@ -309,12 +325,18 @@ object AdaptiveCacheProxy {
         private val tier2TargetMb: Int,
         private val tier3TargetMb: Int,
         initialSniffer: MkvLiveSubtitleSniffer?,
+        initialLowPrefetch: Boolean,
         private val onAlert: (String) -> Unit
     ) {
         private val lock = Object()
         private val diskLock = Any()
         private val clientLock = Any()
         private val closed = AtomicBoolean(false)
+
+        @Volatile private var lowPrefetchMode: Boolean = initialLowPrefetch
+        private val httpReqCount = AtomicInteger(0)
+        private val tailProbeCount = AtomicInteger(0)
+        @Volatile private var lastShortHttp: String = "-"
 
         @Volatile private var currentMainGen: Long = 0L
         private var activeMainSocket: Socket? = null
@@ -369,6 +391,34 @@ object AdaptiveCacheProxy {
         fun isClosed(): Boolean = closed.get()
 
         fun isCurrentMainClient(gen: Long): Boolean = currentMainGen == gen
+
+        fun setLowPrefetchMode(enabled: Boolean) {
+            synchronized(lock) {
+                if (lowPrefetchMode != enabled) {
+                    lowPrefetchMode = enabled
+                    lock.notifyAll()
+                }
+            }
+        }
+
+        fun recordHttpExchange(method: String, statusCode: Int, rangeStart: Long, isTail: Boolean) {
+            val mb = rangeStart / (1024L * 1024L)
+            if (isTail) {
+                tailProbeCount.incrementAndGet()
+                lastShortHttp = "TAIL->$statusCode@${mb}M"
+            } else {
+                httpReqCount.incrementAndGet()
+                lastShortHttp = "$method->$statusCode@${mb}M"
+            }
+        }
+
+        fun debugDiag(): String {
+            val readMb = lastReadOffset / (1024L * 1024L)
+            val totalMb = (totalLength / (1024L * 1024L)).coerceAtLeast(1L)
+            val lpTag = if (lowPrefetchMode) ",LP" else ""
+            val sGen = synchronized(lock) { seekGeneration }
+            return "Req:${readMb}/${totalMb}MB(#${httpReqCount.get()},T${tailProbeCount.get()},S$sGen$lpTag) $lastShortHttp"
+        }
 
         fun activateMainClient(socket: Socket, rangeStart: Long): Long {
             val gen: Long
@@ -815,7 +865,9 @@ object AdaptiveCacheProxy {
 
         private fun findNextChunkToFetchLocked(): Long {
             val base = readChunkCursor.coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
-            val lookAheadLimit = (base + (maxChunks - 4).coerceAtLeast(4)).coerceAtMost(totalChunks - 1)
+            // 续播等待跳转期间只轻预读最多 1MB，避免浪费片头带宽或抢占连接
+            val aheadChunks = if (lowPrefetchMode) 1L else (maxChunks - 4).coerceAtLeast(4).toLong()
+            val lookAheadLimit = (base + aheadChunks).coerceAtMost(totalChunks - 1)
             for (c in base..lookAheadLimit) {
                 if (!hasChunkLocked(c)) return c
             }
@@ -1059,7 +1111,7 @@ object AdaptiveCacheProxy {
                 val now = System.currentTimeMillis()
                 val waited = now - waitStart
                 val sinceSeek = now - lastSeekTimeMs
-                if (playbackStarted && !stalledNotified && waited >= 600 && sinceSeek >= 2500) {
+                if (playbackStarted && !lowPrefetchMode && !stalledNotified && waited >= 600 && sinceSeek >= 2500) {
                     stalledNotified = true
                     triggerStallUpgrade("代理缓冲见底")
                 }
@@ -1076,6 +1128,7 @@ object AdaptiveCacheProxy {
 
         fun triggerStallUpgrade(reason: String) {
             synchronized(lock) {
+                if (lowPrefetchMode) return
                 val now = System.currentTimeMillis()
                 if (now - lastUpgradeTimeMs < 15_000) return
 
