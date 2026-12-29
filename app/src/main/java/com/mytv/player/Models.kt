@@ -184,8 +184,8 @@ data class SubtitleLangStyle(
         val DEFAULT_EN = SubtitleLangStyle(
             scalePercent = 70,
             weightIndex = 0,
-            colorIndex = 0,
-            brightnessIndex = 1,
+            colorIndex = 1,
+            brightnessIndex = 0,
             strokeMode = 1,
             borderAlphaIndex = 2
         )
