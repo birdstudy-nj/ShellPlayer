@@ -17,10 +17,10 @@ import java.util.concurrent.atomic.AtomicInteger
 object PlaybackDebugRecorder {
 
     private const val MAX_SESSIONS = 6
-    private const val MAX_LINES_PER_SESSION = 600
+    private const val MAX_LINES_PER_SESSION = 800
     private const val AUTO_SMOOTH_PLAY_STOP_MS = 5_000L
     private const val AUTO_MAX_DURATION_MS = 60_000L
-    private const val MANUAL_MAX_DURATION_MS = 10 * 60_000L
+    private const val MANUAL_MAX_DURATION_MS = 5 * 60_000L
 
     data class StatusSnapshot(
         val isRecording: Boolean,
@@ -208,8 +208,8 @@ object PlaybackDebugRecorder {
                     finishSessionLocked(
                         cur,
                         nowMono,
-                        reasonZh = "达到10分钟上限自动结束",
-                        reasonEn = "Auto-stopped at 10m limit"
+                        reasonZh = "达到5分钟上限自动结束",
+                        reasonEn = "Auto-stopped at 5m limit"
                     )
                 }
                 return
