@@ -64,6 +64,7 @@ object PlaybackDebugRecorder {
 
     // 自动录制「正常播放满 5 秒」检测状态
     private var smoothAnchorMonoMs: Long = -1L
+    private var smoothAnchorPosMs: Int = -1
     private var lastTickPosMs: Int = -1
     private var lastTickMonoMs: Long = -1L
     private var lastHeartbeatMonoMs: Long = 0L
@@ -169,6 +170,15 @@ object PlaybackDebugRecorder {
         }
     }
 
+    fun resetSmoothTimer() {
+        synchronized(lock) {
+            smoothAnchorMonoMs = -1L
+            smoothAnchorPosMs = -1
+            lastTickPosMs = -1
+            lastTickMonoMs = -1L
+        }
+    }
+
     /**
      * 播放器周期心跳（约每 500ms 调用一次）：
      * - 每 1 秒记录 1 条进度/缓冲/代理快照
@@ -230,17 +240,20 @@ object PlaybackDebugRecorder {
                     lastTickPosMs = posMs
                     lastTickMonoMs = nowMono
                     smoothAnchorMonoMs = -1L
+                    smoothAnchorPosMs = -1
                 } else {
                     val deltaPos = posMs - lastTickPosMs
                     val deltaWall = nowMono - lastTickMonoMs
-                    if (deltaPos > 0 && deltaPos <= 3_500) {
+                    if (deltaPos in 1..2_500 && deltaWall <= 1_500L) {
                         if (smoothAnchorMonoMs < 0L) {
                             smoothAnchorMonoMs = lastTickMonoMs
+                            smoothAnchorPosMs = lastTickPosMs
                         }
                         lastTickPosMs = posMs
                         lastTickMonoMs = nowMono
-                        val smoothMs = nowMono - smoothAnchorMonoMs
-                        if (smoothMs >= AUTO_SMOOTH_PLAY_STOP_MS) {
+                        val smoothWallMs = nowMono - smoothAnchorMonoMs
+                        val smoothMediaMs = posMs - smoothAnchorPosMs
+                        if (smoothWallMs >= AUTO_SMOOTH_PLAY_STOP_MS && smoothMediaMs >= 4_000) {
                             finishSessionLocked(
                                 cur,
                                 nowMono,
@@ -248,16 +261,22 @@ object PlaybackDebugRecorder {
                                 reasonEn = "Auto-stopped after 5s smooth playback"
                             )
                         }
-                    } else if (deltaPos < 0 || deltaPos > 3_500) {
+                    } else if (deltaPos != 0) {
+                        // 发生跳转，或停滞超时后的首次推进：重新起算，绝不把卡顿时间算进顺畅时长
                         lastTickPosMs = posMs
                         lastTickMonoMs = nowMono
                         smoothAnchorMonoMs = -1L
+                        smoothAnchorPosMs = -1
                     } else if (deltaWall >= 1_500L) {
+                        // 进度停滞超过 1.5 秒：打断顺畅计时并推进基准时间戳
                         smoothAnchorMonoMs = -1L
+                        smoothAnchorPosMs = -1
+                        lastTickMonoMs = nowMono
                     }
                 }
             } else {
                 smoothAnchorMonoMs = -1L
+                smoothAnchorPosMs = -1
                 lastTickPosMs = -1
                 lastTickMonoMs = -1L
             }
@@ -305,6 +324,7 @@ object PlaybackDebugRecorder {
 
     private fun resetSmoothStateLocked() {
         smoothAnchorMonoMs = -1L
+        smoothAnchorPosMs = -1
         lastTickPosMs = -1
         lastTickMonoMs = -1L
         lastHeartbeatMonoMs = 0L
