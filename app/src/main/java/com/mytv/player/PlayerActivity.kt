@@ -46,8 +46,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val SEEK_RESUME_STAY_MS = 2_000L
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val RESUME_WARMUP_PLAY_MS = 3_000L
-        const val STALL_AUTORECOVER_MS = 7_000L
-        const val STALL_AUTORECOVER_COOLDOWN_MS = 8_000L
         const val STALL_AUTORECOVER_MAX_RETRIES = 2
         const val DOUBLE_BACK_INTERVAL_MS = 2_500L
     }
@@ -105,6 +103,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val leftArrow: ImageView,
         val valueView: TextView,
         val rightArrow: ImageView
+    )
+
+    private data class StallRecoverProfile(
+        val timeoutMs: Long,
+        val cooldownMs: Long,
+        val minDeliveredBytes: Long,
+        val minBufferedBytes: Long,
+        val tierTag: String
     )
 
     private class MaxHeightScrollView(
@@ -204,6 +210,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var lastAutoRecoverMs: Long = 0L
     private var autoRecoverAttempts: Int = 0
     private var autoRecoverAnchorPosMs: Int = -1
+    private var cachedTracksSummary: String = "-"
+    private var isTouchDraggingSeekBar: Boolean = false
 
     // 播放器状态
     private var mediaPlayer: MediaPlayer? = null
@@ -303,7 +311,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     )
 
     private val hideHudRunnable = Runnable {
-        if (mediaPlayer?.isPlaying == true && !capsuleMode && !isSeekPreviewing) {
+        if (mediaPlayer?.isPlaying == true && !capsuleMode && !isSeekPreviewing && !isTouchDraggingSeekBar) {
             hudLayout.visibility = View.GONE
             if (topBarSource == TopBarSource.MENU_FOLLOW || topBarSource == TopBarSource.INITIAL) {
                 hideTopBarInternal()
@@ -384,7 +392,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     handleDelayedResumeTick(mp, pos, playing)
                     checkDecoderStallAutoRecover(mp, pos, dur, playing, now)
 
-                    if (!isSeekPreviewing) {
+                    if (!isSeekPreviewing && !isTouchDraggingSeekBar) {
                         seekBar.progress = pos
                         currentTimeText.text = MediaFormats.formatDuration(pos.toLong())
                     }
@@ -406,14 +414,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (PlaybackDebugRecorder.isRecording()) {
                     val canSmooth = resumeState != ResumeState.WAIT_PLAY_3S &&
                         resumeState != ResumeState.SEEKING &&
-                        !isSeekPreviewing
+                        !isSeekPreviewing &&
+                        !isTouchDraggingSeekBar
                     PlaybackDebugRecorder.onPlaybackTick(
                         posMs = pos,
                         durMs = dur,
                         playing = playing,
                         canCountSmoothPlay = canSmooth,
                         resumeStateTag = resumeStateSummary(),
-                        tracksSummary = selectedTracksSummary(mp),
+                        tracksSummary = cachedTracksSummary,
                         proxySummary = if (isRemoteSource) AdaptiveCacheProxy.debugDiag() else "Local"
                     )
                 }
@@ -667,17 +676,50 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        cancelPendingAutoResume()
-                        PlaybackDebugRecorder.startAutoSession(
-                            I18n.t("拖动进度条", "SeekBar Drag"),
-                            buildCurrentMediaSummary()
-                        )
-                        PlaybackDebugRecorder.log("SEEKBAR", "target=${MediaFormats.formatDuration(progress.toLong())}")
-                        seekToPos(progress)
+                        currentTimeText.text = MediaFormats.formatDuration(progress.toLong())
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    isTouchDraggingSeekBar = true
+                    cancelPendingAutoResume()
+                    handler.removeCallbacks(hideHudRunnable)
+                    if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+                        awaitingSeekResume = false
+                        showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
+                    }
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    isTouchDraggingSeekBar = false
+                    val mp = mediaPlayer ?: return
+                    if (!isPrepared || sb == null) return
+                    val target = sb.progress.coerceIn(0, mp.duration.coerceAtLeast(0))
+                    val now = System.currentTimeMillis()
+                    autoRecoverAttempts = 0
+                    lastPosChangeTimeMs = now
+                    stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+                    val targetStr = MediaFormats.formatDuration(target.toLong())
+                    PlaybackDebugRecorder.startAutoSession(
+                        I18n.t("拖动进度条->$targetStr", "SeekBar->$targetStr"),
+                        buildCurrentMediaSummary()
+                    )
+                    PlaybackDebugRecorder.log("SEEKBAR", "target=$targetStr")
+                    seekToPos(target)
+                    showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+                    if (topBarSource == TopBarSource.SEEK) {
+                        val playing = try { mp.isPlaying } catch (_: Exception) { false }
+                        handler.removeCallbacks(hideTopBarRunnable)
+                        if (playing) {
+                            awaitingSeekResume = true
+                            seekCommitTimeMs = now
+                            seekResumeLastPos = -1
+                        } else {
+                            awaitingSeekResume = false
+                            handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+                        }
+                    }
+                }
             })
         }
 
@@ -765,7 +807,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    // ==================== 延迟 3 秒安全续播 & 解码卡死自救 ====================
+    private fun refreshSelectedTracksSummary(mp: MediaPlayer?): String {
+        val summary = selectedTracksSummary(mp)
+        cachedTracksSummary = summary
+        return summary
+    }
+
+    // ==================== 延迟 3 秒安全续播 & 按码率分档解码卡死自救 ====================
 
     private fun handleDelayedResumeTick(mp: MediaPlayer, pos: Int, playing: Boolean) {
         when (resumeState) {
@@ -835,9 +883,35 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * 解码器缓冲水位死锁自救：
-     * 若播放态下进度停滞 >= 12 秒，且代理层仍在持续吞流（>= 4MB）或已有充足缓存（>= 2MB），
-     * 说明并非断网而是系统解码管道卡死，自动用 SEEK_NEXT_SYNC 向前微调跳过故障关键帧。
+     * 按影片平均码率（文件大小 ÷ 时长）分档；未知时长时回退按文件大小（对应 2 小时电影的 3G / 6G / 9G 梯度）。
+     */
+    private fun resolveStallRecoverProfile(durMs: Int): StallRecoverProfile {
+        val mb = 1024L * 1024L
+        if (fileSize > 0L && durMs > 10_000) {
+            val avgMbPerSec = (fileSize * 1000.0 / durMs.toDouble()) / (1024.0 * 1024.0)
+            return when {
+                avgMbPerSec < 0.45 -> StallRecoverProfile(7_000L, 8_000L, 10L * mb, 5L * mb, "T1(<0.45M/s)")
+                avgMbPerSec < 0.90 -> StallRecoverProfile(9_000L, 10_000L, 16L * mb, 8L * mb, "T2(<0.90M/s)")
+                avgMbPerSec < 1.35 -> StallRecoverProfile(11_000L, 12_000L, 22L * mb, 10L * mb, "T3(<1.35M/s)")
+                else -> StallRecoverProfile(14_000L, 14_000L, 30L * mb, 12L * mb, "T4(>=1.35M/s)")
+            }
+        }
+        if (fileSize > 0L) {
+            val gb = fileSize / (1024.0 * 1024.0 * 1024.0)
+            return when {
+                gb < 3.0 -> StallRecoverProfile(7_000L, 8_000L, 10L * mb, 5L * mb, "S1(<3G)")
+                gb < 6.0 -> StallRecoverProfile(9_000L, 10_000L, 16L * mb, 8L * mb, "S2(3-6G)")
+                gb < 9.0 -> StallRecoverProfile(11_000L, 12_000L, 22L * mb, 10L * mb, "S3(6-9G)")
+                else -> StallRecoverProfile(14_000L, 14_000L, 30L * mb, 12L * mb, "S4(>=9G)")
+            }
+        }
+        return StallRecoverProfile(9_000L, 10_000L, 16L * mb, 8L * mb, "DEF")
+    }
+
+    /**
+     * 解码器缓冲水位死锁自救（按平均码率分档）：
+     * 若播放态下进度停滞超过分档超时，且停滞期间代理层仍在持续狂吞流或缓存已充裕，
+     * 说明并非断网而是系统解码管道死锁，自动用 SEEK_NEXT_SYNC 向前微调跳过故障关键帧。
      */
     private fun checkDecoderStallAutoRecover(
         mp: MediaPlayer,
@@ -846,17 +920,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         playing: Boolean,
         now: Long
     ) {
-        if (!playing || isSeekPreviewing || dur <= 5_000) return
+        if (!playing || isSeekPreviewing || isTouchDraggingSeekBar || dur <= 5_000) return
         if (resumeState == ResumeState.WAIT_PLAY_3S) return
         if (autoRecoverAttempts >= STALL_AUTORECOVER_MAX_RETRIES) return
-        if (lastPosChangeTimeMs <= 0L || now - lastPosChangeTimeMs < STALL_AUTORECOVER_MS) return
-        if (now - lastAutoRecoverMs < STALL_AUTORECOVER_COOLDOWN_MS) return
-        if (resumeState == ResumeState.SEEKING && now - resumeSeekIssuedAtMs < STALL_AUTORECOVER_MS) return
 
+        val profile = resolveStallRecoverProfile(dur)
+        if (lastPosChangeTimeMs <= 0L || now - lastPosChangeTimeMs < profile.timeoutMs) return
+        if (now - lastAutoRecoverMs < profile.cooldownMs) return
+        if (resumeState == ResumeState.SEEKING && now - resumeSeekIssuedAtMs < profile.timeoutMs) return
+
+        var deliveredSinceStall = 0L
+        var bufferedNow = 0L
         if (isRemoteSource) {
-            val deliveredSinceStall = (AdaptiveCacheProxy.totalDeliveredBytes() - stallStartDeliveredBytes).coerceAtLeast(0L)
-            val bufferedNow = AdaptiveCacheProxy.currentStats()?.bufferedBytes ?: 0L
-            if (deliveredSinceStall < 4L * 1024 * 1024 && bufferedNow < 2L * 1024 * 1024) {
+            deliveredSinceStall = (AdaptiveCacheProxy.totalDeliveredBytes() - stallStartDeliveredBytes).coerceAtLeast(0L)
+            bufferedNow = AdaptiveCacheProxy.currentStats()?.bufferedBytes ?: 0L
+            if (deliveredSinceStall < profile.minDeliveredBytes && bufferedNow < profile.minBufferedBytes) {
                 return
             }
         }
@@ -866,6 +944,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         lastPosChangeTimeMs = now
         autoRecoverAnchorPosMs = pos
         stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+        if (resumeState == ResumeState.SEEKING) {
+            resumeSeekIssuedAtMs = now
+            resumeSeekBasePosMs = -1
+        }
 
         val maxTarget = (dur - 1_000).coerceAtLeast(0)
         val target = if (resumeState == ResumeState.SEEKING && pendingResumeTargetMs > 0) {
@@ -879,7 +961,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             (pos + step).coerceIn(0, maxTarget)
         }
 
-        PlaybackDebugRecorder.log("NUDGE", "attempt=$autoRecoverAttempts from=${MediaFormats.formatDuration(pos.toLong())} to=${MediaFormats.formatDuration(target.toLong())}")
+        PlaybackDebugRecorder.log(
+            "NUDGE",
+            "attempt=$autoRecoverAttempts tier=${profile.tierTag} deliv=${deliveredSinceStall / (1024L * 1024L)}M buf=${bufferedNow / (1024L * 1024L)}M from=${MediaFormats.formatDuration(pos.toLong())} to=${MediaFormats.formatDuration(target.toLong())}"
+        )
         seekToPos(target, preferNextSync = true)
         showAlertBanner(
             I18n.t("检测到解码卡顿，已自动微调恢复...", "Decoder stall detected, auto-recovering..."),
@@ -908,6 +993,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         if (systemSubDisabledForSession) return
         systemSubDisabledForSession = true
         val detail = disableSystemSubtitles(player)
+        refreshSelectedTracksSummary(player)
         PlaybackDebugRecorder.log("DISABLE_SYS_SUB", detail)
     }
 
@@ -947,7 +1033,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         hudLayout.visibility = View.VISIBLE
         showTopBar(TopBarSource.INITIAL, INITIAL_BARS_TIMEOUT_MS)
         handler.removeCallbacks(hideHudRunnable)
-        if (!isSeekPreviewing) {
+        if (!isSeekPreviewing && !isTouchDraggingSeekBar) {
             handler.postDelayed(hideHudRunnable, INITIAL_BARS_TIMEOUT_MS)
         }
     }
@@ -956,7 +1042,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         if (activePanel != PanelMode.NONE) return
         hudLayout.visibility = View.VISIBLE
         handler.removeCallbacks(hideHudRunnable)
-        if (!capsuleMode && !isSeekPreviewing && mediaPlayer?.isPlaying == true) {
+        if (!capsuleMode && !isSeekPreviewing && !isTouchDraggingSeekBar && mediaPlayer?.isPlaying == true) {
             handler.postDelayed(hideHudRunnable, timeoutMs)
         }
     }
@@ -2027,6 +2113,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         try {
             mediaPlayer?.selectTrack(chosen.mediaPlayerIndex)
             selectedAudioMpIndex = chosen.mediaPlayerIndex
+            refreshSelectedTracksSummary(mediaPlayer)
             PlaybackDebugRecorder.log("AUDIO_SWITCH", "idx=${chosen.mediaPlayerIndex} label=${chosen.label}")
             refreshAudioTracks()
             showAlertBanner(I18n.t("已切换音轨：${chosen.label}", "Audio switched: ${chosen.label}"))
@@ -2638,6 +2725,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
             mp.setOnSeekCompleteListener { player ->
                 val cur = try { player.currentPosition } catch (_: Exception) { -1 }
+                val now = System.currentTimeMillis()
+                if (cur >= 0) lastObservedPosMs = cur
+                lastPosChangeTimeMs = now
+                stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
                 PlaybackDebugRecorder.log("SEEK_COMPLETE", "pos=${if (cur >= 0) MediaFormats.formatDuration(cur.toLong()) else "--"}")
             }
 
@@ -2651,6 +2742,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     }
                     MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
                         PlaybackDebugRecorder.log("INFO_BUF_START", "extra=$extra")
+                        PlaybackDebugRecorder.resetSmoothTimer()
                         if (isRemoteSource) {
                             AdaptiveCacheProxy.reportPlayerBufferingStall()
                         }
@@ -2686,7 +2778,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 PlaybackDebugRecorder.updateMediaInfo(buildCurrentMediaSummary())
                 PlaybackDebugRecorder.log(
                     "PREPARED",
-                    "dur=${MediaFormats.formatDuration(dur.toLong())} size=${videoWidth}x${videoHeight} trk=${selectedTracksSummary(player)}"
+                    "dur=${MediaFormats.formatDuration(dur.toLong())} size=${videoWidth}x${videoHeight} trk=${refreshSelectedTracksSummary(player)}"
                 )
 
                 val saved = AppStore.getProgress(this, AppStore.videoKeyOf(shortcut, filePath))
@@ -3380,6 +3472,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             "API19"
         }
         PlaybackDebugRecorder.log("SEEK_CALL", "target=${MediaFormats.formatDuration(targetMs.toLong())} mode=$modeLabel")
+        PlaybackDebugRecorder.resetSmoothTimer()
         seekBar.progress = targetMs
         currentTimeText.text = MediaFormats.formatDuration(targetMs.toLong())
     }
@@ -3501,6 +3594,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         lastAutoRecoverMs = 0L
         autoRecoverAttempts = 0
         autoRecoverAnchorPosMs = -1
+        cachedTracksSummary = "-"
+        isTouchDraggingSeekBar = false
         liveSniffer = null
         handler.removeCallbacksAndMessages(null)
         mediaPlayer?.apply {
