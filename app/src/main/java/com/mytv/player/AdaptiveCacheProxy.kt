@@ -16,14 +16,17 @@ import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 object AdaptiveCacheProxy {
 
     private const val CHUNK_SIZE = 512 * 1024       // 保持 512KB 块大小（1MB = 2 块）
     private const val STREAM_SUB_READ = 32 * 1024   // 32KB 渐进吐出，Seek 后首批数据毫秒级返回
     private const val MAX_CONSECUTIVE_ZERO_READS = 10
+    private const val SOFT_PREEMPT_ABORT_MS = 350L  // 软抢占宽限期：超时未响应才强行 abort 断连
 
     private data class RangeParseResult(
         val isRangeRequest: Boolean,
@@ -125,6 +128,8 @@ object AdaptiveCacheProxy {
     }
 
     fun currentStats(): CacheStats? = activeSession?.snapshotStats()
+
+    fun totalDeliveredBytes(): Long = activeSession?.totalDeliveredBytes() ?: 0L
 
     fun lastHttpDiag(): String = lastHttpExchange
 
@@ -336,10 +341,16 @@ object AdaptiveCacheProxy {
         private val historyLock = Any()
         private val closed = AtomicBoolean(false)
 
+        private val abortScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "ShellAbortWatch").apply { isDaemon = true }
+        }
+
         @Volatile private var lowPrefetchMode: Boolean = initialLowPrefetch
         private val httpReqCount = AtomicInteger(0)
         private val tailProbeCount = AtomicInteger(0)
         private val netErrorCount = AtomicInteger(0)
+        private val streamReuseCount = AtomicInteger(0)
+        private val totalDelivered = AtomicLong(0L)
         private val httpHistory = ArrayDeque<String>()
         @Volatile private var lastReadWaitMs: Long = 0L
 
@@ -354,6 +365,8 @@ object AdaptiveCacheProxy {
         private var seekGeneration: Long = 0L
         private var fetchingChunkIdx: Long = -1L
         private var activeFetchStream: RandomAccessStream? = null
+        private var activeFetchGen: Long = -1L
+        private var abortedFetchStream: RandomAccessStream? = null
         private var activeChunkIdx: Long = -1L
         private var activeChunkBuf: ByteArray? = null
         private var activeChunkExpected: Int = 0
@@ -402,6 +415,8 @@ object AdaptiveCacheProxy {
 
         fun isCurrentMainClient(gen: Long): Boolean = currentMainGen == gen
 
+        fun totalDeliveredBytes(): Long = totalDelivered.get()
+
         fun setLowPrefetchMode(enabled: Boolean) {
             synchronized(lock) {
                 if (lowPrefetchMode != enabled) {
@@ -435,6 +450,7 @@ object AdaptiveCacheProxy {
 
         fun recordClientDelivered(bytes: Int) {
             val now = System.currentTimeMillis()
+            totalDelivered.addAndGet(bytes.toLong())
             clientLastDeliveryMs = now
             clientWindowBytes += bytes
             val elapsed = now - clientWindowStartMs
@@ -475,7 +491,7 @@ object AdaptiveCacheProxy {
                 if (httpHistory.isEmpty()) "-" else httpHistory.joinToString(">")
             }
 
-            return "Read:${readMb}/${totalMb}M(+${formatCompactRate(pullBps)}) | Fetch:$fetchStr | Buf:$cachedChunks/${capChunks}c | W:${lastReadWaitMs}ms | #${httpReqCount.get()}(T${tailProbeCount.get()},S$sGen,E${netErrorCount.get()}$lpTag) [$hist]"
+            return "Read:${readMb}/${totalMb}M(+${formatCompactRate(pullBps)}) | Fetch:$fetchStr | Buf:$cachedChunks/${capChunks}c | W:${lastReadWaitMs}ms | #${httpReqCount.get()}(T${tailProbeCount.get()},S$sGen,R${streamReuseCount.get()},E${netErrorCount.get()}$lpTag) [$hist]"
         }
 
         private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
@@ -492,10 +508,10 @@ object AdaptiveCacheProxy {
             if (prev != null && prev !== socket) {
                 try { prev.close() } catch (_: Exception) {}
             }
-            val streamToAbort = synchronized(lock) {
+            val watchTarget = synchronized(lock) {
                 scheduleTargetPositionLocked(rangeStart, forcePreempt = true)
             }
-            streamToAbort?.abort()
+            scheduleSoftPreemptAbort(watchTarget)
             return gen
         }
 
@@ -507,7 +523,11 @@ object AdaptiveCacheProxy {
             }
         }
 
-        private fun scheduleTargetPositionLocked(offset: Long, forcePreempt: Boolean): RandomAccessStream? {
+        /**
+         * 软抢占：递增 seekGeneration 通知后台线程尽快切到新目标位置，
+         * 优先等待当前 32KB 子块读完后直接复用原连接 seek()；仅在超时阻塞时由看门狗兜底 abort()。
+         */
+        private fun scheduleTargetPositionLocked(offset: Long, forcePreempt: Boolean): Pair<RandomAccessStream, Long>? {
             val targetChunk = (offset / CHUNK_SIZE).coerceIn(0L, (totalChunks - 1).coerceAtLeast(0L))
             val prevCursor = readChunkCursor
             readChunkCursor = targetChunk
@@ -517,7 +537,7 @@ object AdaptiveCacheProxy {
             val alreadyCached = hasChunkLocked(targetChunk)
             val isFetchingTarget = (fetchingChunkIdx == targetChunk)
 
-            var streamToAbort: RandomAccessStream? = null
+            var watchTarget: Pair<RandomAccessStream, Long>? = null
             if (!alreadyCached && !isFetchingTarget) {
                 val fetchingOther = (fetchingChunkIdx != -1L)
                 val jumpedFar = fetchingOther &&
@@ -527,15 +547,39 @@ object AdaptiveCacheProxy {
                     if (fetchingOther || targetChunk != prevCursor || forcePreempt) {
                         seekGeneration++
                         lastSeekTimeMs = System.currentTimeMillis()
-                        streamToAbort = activeFetchStream
-                        activeFetchStream = null
+                        val curStream = activeFetchStream
+                        if (curStream != null) {
+                            watchTarget = curStream to seekGeneration
+                        }
                         fetchingChunkIdx = -1L
                         clearActiveChunkLocked()
                     }
                 }
             }
             lock.notifyAll()
-            return streamToAbort
+            return watchTarget
+        }
+
+        private fun scheduleSoftPreemptAbort(watchTarget: Pair<RandomAccessStream, Long>?) {
+            if (watchTarget == null || closed.get()) return
+            val (streamToWatch, targetGen) = watchTarget
+            try {
+                abortScheduler.schedule({
+                    val shouldAbort = synchronized(lock) {
+                        val stuck = !closed.get() &&
+                            activeFetchStream === streamToWatch &&
+                            activeFetchGen < targetGen
+                        if (stuck) {
+                            abortedFetchStream = streamToWatch
+                        }
+                        stuck
+                    }
+                    if (shouldAbort) {
+                        streamToWatch.abort()
+                    }
+                }, SOFT_PREEMPT_ABORT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+            }
         }
 
         private fun clearActiveChunkLocked() {
@@ -779,9 +823,11 @@ object AdaptiveCacheProxy {
                                     streamPos = 0L
                                     if (seekGeneration != mySeekGen) {
                                         if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                        streamReuseCount.incrementAndGet()
                                         0
                                     } else {
                                         activeFetchStream = opened
+                                        activeFetchGen = mySeekGen
                                         1
                                     }
                                 }
@@ -792,9 +838,11 @@ object AdaptiveCacheProxy {
                             val stillValid = synchronized(lock) {
                                 if (seekGeneration != mySeekGen) {
                                     if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
+                                    streamReuseCount.incrementAndGet()
                                     false
                                 } else {
                                     activeFetchStream = stream
+                                    activeFetchGen = mySeekGen
                                     true
                                 }
                             }
@@ -810,7 +858,11 @@ object AdaptiveCacheProxy {
                         val readyToRead = synchronized(lock) {
                             if (seekGeneration != mySeekGen) {
                                 if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
-                                if (activeFetchStream === curStream) activeFetchStream = null
+                                if (activeFetchStream === curStream) {
+                                    activeFetchStream = null
+                                    activeFetchGen = -1L
+                                }
+                                streamReuseCount.incrementAndGet()
                                 false
                             } else {
                                 activeChunkIdx = targetChunk
@@ -824,13 +876,17 @@ object AdaptiveCacheProxy {
 
                         var readTotal = 0
                         var zeroReads = 0
+                        var hitEof = false
                         while (readTotal < expectedLen && !closed.get()) {
                             val preempted = synchronized(lock) { seekGeneration != mySeekGen }
                             if (preempted) break
 
                             val step = minOf(STREAM_SUB_READ, expectedLen - readTotal)
                             val n = curStream.read(buf, readTotal, step)
-                            if (n < 0) break
+                            if (n < 0) {
+                                hitEof = true
+                                break
+                            }
                             if (n == 0) {
                                 zeroReads++
                                 if (zeroReads >= MAX_CONSECUTIVE_ZERO_READS) {
@@ -855,18 +911,28 @@ object AdaptiveCacheProxy {
 
                         if (closed.get()) break
 
-                        val wasPreempted = synchronized(lock) {
-                            if (activeFetchStream === curStream) activeFetchStream = null
+                        val (wasPreempted, wasAborted) = synchronized(lock) {
+                            if (activeFetchStream === curStream) {
+                                activeFetchStream = null
+                                activeFetchGen = -1L
+                            }
                             if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
-                            seekGeneration != mySeekGen
+                            val ab = (abortedFetchStream === curStream)
+                            if (ab) abortedFetchStream = null
+                            (seekGeneration != mySeekGen) to ab
                         }
                         if (wasPreempted) {
                             synchronized(lock) {
                                 if (activeChunkBuf === buf) clearActiveChunkLocked()
                             }
-                            try { curStream.close() } catch (_: Exception) {}
-                            stream = null
-                            streamPos = -1L
+                            if (hitEof || wasAborted) {
+                                try { curStream.close() } catch (_: Exception) {}
+                                stream = null
+                                streamPos = -1L
+                            } else {
+                                // 软抢占成功：保留已建立的 SMB/远端连接，下一轮直接 seek() 复用
+                                streamReuseCount.incrementAndGet()
+                            }
                             consecutiveErrors = 0
                             continue
                         }
@@ -886,7 +952,11 @@ object AdaptiveCacheProxy {
                         Thread.interrupted()
                         val wasPreempted = synchronized(lock) {
                             if (activeChunkBuf === buf) clearActiveChunkLocked()
-                            if (activeFetchStream === stream) activeFetchStream = null
+                            if (activeFetchStream === stream) {
+                                activeFetchStream = null
+                                activeFetchGen = -1L
+                            }
+                            if (abortedFetchStream === stream) abortedFetchStream = null
                             if (fetchingChunkIdx == targetChunk) fetchingChunkIdx = -1L
                             seekGeneration != mySeekGen
                         }
@@ -918,6 +988,8 @@ object AdaptiveCacheProxy {
                     fetchingChunkIdx = -1L
                     clearActiveChunkLocked()
                     activeFetchStream = null
+                    activeFetchGen = -1L
+                    abortedFetchStream = null
                 }
                 try { stream?.close() } catch (_: Exception) {}
             }
@@ -1093,7 +1165,7 @@ object AdaptiveCacheProxy {
                 var activeAvail = 0
                 var pinnedUsbSlot = -1
                 var usbLen = 0
-                var streamToAbort: RandomAccessStream? = null
+                var watchTarget: Pair<RandomAccessStream, Long>? = null
 
                 synchronized(lock) {
                     if (currentMainGen != streamGen) return -1
@@ -1129,11 +1201,11 @@ object AdaptiveCacheProxy {
                             lock.notifyAll()
                         }
                     } else {
-                        streamToAbort = scheduleTargetPositionLocked(offset, forcePreempt = false)
+                        watchTarget = scheduleTargetPositionLocked(offset, forcePreempt = false)
                     }
                 }
 
-                streamToAbort?.abort()
+                scheduleSoftPreemptAbort(watchTarget)
 
                 val localRam = ramHit
                 if (localRam != null) {
@@ -1357,6 +1429,7 @@ object AdaptiveCacheProxy {
 
         fun close() {
             if (!closed.compareAndSet(false, true)) return
+            abortScheduler.shutdownNow()
             val mainSock: Socket?
             synchronized(clientLock) {
                 currentMainGen++
@@ -1371,6 +1444,8 @@ object AdaptiveCacheProxy {
                 fetchingChunkIdx = -1L
                 fetchStream = activeFetchStream
                 activeFetchStream = null
+                activeFetchGen = -1L
+                abortedFetchStream = null
                 clearActiveChunkLocked()
                 ramChunks.clear()
                 usbChunkToSlot.clear()
