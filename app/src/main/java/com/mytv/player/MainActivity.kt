@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.init(this)
+        AnalyticsClient.init(application)
         setupUi()
         requestStoragePermissions()
     }
@@ -1527,6 +1528,149 @@ class MainActivity : Activity() {
             }
         }
         container.addView(usbSelectorRow)
+
+        // 3.5 匿名使用统计开关（关闭时弹窗诚恳挽留）
+        var selectedAnalytics = AnalyticsClient.isEnabled(this)
+        val analyticsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = UiKit.dp(this@MainActivity, 12)
+                bottomMargin = UiKit.dp(this@MainActivity, 2)
+            }
+        }
+        analyticsRow.addView(TextView(this).apply {
+            text = I18n.t("匿名使用统计", "Anonymous Stats")
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 14) }
+        })
+
+        val analyticsChoices = listOf(
+            true to I18n.t("开启（推荐）", "On (Recommended)"),
+            false to I18n.t("关闭", "Off")
+        )
+        val analyticsTabs = mutableListOf<LinearLayout>()
+        val analyticsTexts = mutableListOf<TextView>()
+        val analyticsChecks = mutableListOf<ImageView>()
+
+        fun updateAnalyticsTabsUi() {
+            analyticsChoices.forEachIndexed { idx, (enabledVal, _) ->
+                val active = enabledVal == selectedAnalytics
+                analyticsTabs[idx].background = UiKit.segmentedOptionBg(this, active)
+                analyticsTexts[idx].setTextColor(if (active) Color.WHITE else UiKit.TEXT_SECONDARY)
+                analyticsChecks[idx].visibility = if (active) View.VISIBLE else View.GONE
+            }
+        }
+
+        fun showAnalyticsDisableConfirm() {
+            val confirmBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.TRANSPARENT)
+                setPadding(
+                    UiKit.dp(this@MainActivity, 22),
+                    UiKit.dp(this@MainActivity, 14),
+                    UiKit.dp(this@MainActivity, 22),
+                    UiKit.dp(this@MainActivity, 16)
+                )
+            }
+            confirmBox.addView(TextView(this).apply {
+                text = I18n.t(
+                    "外壳播放器完全免费且无广告。匿名统计仅用于了解装机版本、电视机型和软件使用时长，绝不收集任何影片名称、文件路径或局域网地址。\n\n这些基础数据能帮助开发者持续优化电视适配，真诚希望您能保持开启。",
+                    "ShellPlayer is completely free and ad-free. Anonymous stats only record app version, TV model, and usage duration — never movie titles, paths, or network addresses.\n\nThis helps us improve TV compatibility. Please consider keeping it on."
+                )
+                textSize = 14f
+                setTextColor(UiKit.TEXT_PRIMARY)
+                setLineSpacing(UiKit.dp(this@MainActivity, 3).toFloat(), 1f)
+            })
+
+            val confirmDialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
+                .setCustomTitle(UiKit.dialogTitleView(this, I18n.t("希望您能保持开启", "Please Keep Stats On")))
+                .setView(confirmBox)
+                .create()
+
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, UiKit.dp(this@MainActivity, 16), 0, 0)
+            }
+            actionRow.addView(UiKit.tvButton(this, I18n.t("仍然关闭", "Still Turn Off")) {
+                selectedAnalytics = false
+                updateAnalyticsTabsUi()
+                confirmDialog.dismiss()
+            })
+            val keepBtn = UiKit.tvButton(this, I18n.t("保持开启", "Keep On"), normalColor = UiKit.ACCENT_BLUE) {
+                selectedAnalytics = true
+                updateAnalyticsTabsUi()
+                confirmDialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
+            }
+            actionRow.addView(keepBtn)
+            confirmBox.addView(actionRow)
+
+            UiKit.showDarkDialog(confirmDialog)
+            keepBtn.post { keepBtn.requestFocusFromTouch() }
+        }
+
+        analyticsChoices.forEachIndexed { idx, (enabledVal, label) ->
+            val tab = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isFocusable = true
+                isClickable = true
+                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) leftMargin = UiKit.dp(this@MainActivity, 8)
+                }
+                setOnClickListener {
+                    if (!enabledVal && selectedAnalytics) {
+                        showAnalyticsDisableConfirm()
+                    } else {
+                        selectedAnalytics = enabledVal
+                        updateAnalyticsTabsUi()
+                    }
+                }
+            }
+            val iv = ImageView(this).apply {
+                setImageDrawable(checkDrawable)
+                layoutParams = LinearLayout.LayoutParams(checkPx, checkPx).apply {
+                    rightMargin = UiKit.dp(this@MainActivity, 5)
+                }
+            }
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 13f
+                isSingleLine = true
+            }
+            tab.addView(iv)
+            tab.addView(tv)
+            analyticsTabs.add(tab)
+            analyticsTexts.add(tv)
+            analyticsChecks.add(iv)
+            analyticsRow.addView(tab)
+        }
+        updateAnalyticsTabsUi()
+        container.addView(analyticsRow)
+
+        container.addView(TextView(this).apply {
+            text = I18n.t(
+                "仅统计版本、机型与使用时长，绝不收集影片名、路径或网络地址",
+                "Only records version, device & usage time; never collects filenames or addresses"
+            )
+            textSize = 11f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@MainActivity, 2), 0, UiKit.dp(this@MainActivity, 4))
+        })
 
         // 4. 关于卡片（左右布局 + 精简版本号 + 直出二维码）
         container.addView(UiKit.fieldLabel(this, I18n.t("关于 ${I18n.appName()}", "About ${I18n.appName()}")))
