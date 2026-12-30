@@ -24,6 +24,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -37,6 +38,7 @@ import org.json.JSONObject
 
 class MainActivity : Activity() {
 
+    private lateinit var qrConfigBtn: Button
     private lateinit var recentSection: LinearLayout
     private lateinit var recentRow: LinearLayout
     private lateinit var gridView: GridView
@@ -58,11 +60,31 @@ class MainActivity : Activity() {
         super.onResume()
         refreshRecent()
         refreshGrid()
+        qrConfigBtn.post { applyDefaultHomeFocus() }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         webServer?.stop()
+    }
+
+    /**
+     * 首页默认焦点优先级：最近观看第 1 项 > 快捷文件夹第 1 项 > 扫码配置
+     */
+    private fun applyDefaultHomeFocus() {
+        when {
+            recentRow.childCount > 0 -> {
+                recentRow.getChildAt(0)?.requestFocus()
+            }
+            shortcuts.isNotEmpty() -> {
+                lastSelectedGridPos = 0
+                gridView.requestFocus()
+                gridView.setSelection(0)
+            }
+            else -> {
+                qrConfigBtn.requestFocus()
+            }
+        }
     }
 
     private fun buildSectionTitle(main: String, hint: String): SpannableStringBuilder {
@@ -99,11 +121,11 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
 
-        fun addTopBtn(label: String, accent: Boolean = false, action: () -> Unit) {
+        fun addTopBtn(label: String, action: () -> Unit): Button {
             val btn = UiKit.tvButton(
                 this,
                 label,
-                normalColor = if (accent) Color.parseColor("#1D3557") else UiKit.BG_CARD,
+                normalColor = UiKit.BG_CARD,
                 onClick = action
             ).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -112,10 +134,11 @@ class MainActivity : Activity() {
                 ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
             }
             topBar.addView(btn)
+            return btn
         }
 
-        addTopBtn(I18n.t("扫码配置", "QR Config")) { showQrConfigDialog() }
-        addTopBtn(I18n.t("+ 连接网络源", "+ Network"), accent = true) { showAddRemoteDialog() }
+        qrConfigBtn = addTopBtn(I18n.t("扫码配置", "QR Config")) { showQrConfigDialog() }
+        addTopBtn(I18n.t("+ 连接网络源", "+ Network")) { showAddRemoteDialog() }
         addTopBtn(I18n.t("+ 本地 / U盘", "+ Local / USB")) { showLocalFolderPicker() }
         addTopBtn(I18n.t("设置", "Settings")) { showSettingsDialog() }
         root.addView(topBar)
@@ -363,6 +386,9 @@ class MainActivity : Activity() {
     }
 
     private fun showRecentMenu(rec: PlaybackRecord) {
+        val currentIdx = (0 until recentRow.childCount).firstOrNull {
+            (recentRow.getChildAt(it).tag as? PlaybackRecord)?.videoKey == rec.videoKey
+        } ?: 0
         val items = arrayOf(
             I18n.t("立即续播", "Resume Now"),
             I18n.t("删除此条记录", "Remove This Item"),
@@ -376,10 +402,18 @@ class MainActivity : Activity() {
                     1 -> {
                         AppStore.removePlaybackRecord(this, rec.videoKey)
                         refreshRecent()
+                        qrConfigBtn.post {
+                            if (recentRow.childCount > 0) {
+                                recentRow.getChildAt(currentIdx.coerceIn(0, recentRow.childCount - 1))?.requestFocus()
+                            } else {
+                                applyDefaultHomeFocus()
+                            }
+                        }
                     }
                     2 -> {
                         AppStore.clearPlaybackRecords(this)
                         refreshRecent()
+                        qrConfigBtn.post { applyDefaultHomeFocus() }
                     }
                 }
             }
@@ -533,8 +567,19 @@ class MainActivity : Activity() {
         }
         actions.add(I18n.t("重命名快捷方式", "Rename Shortcut") to { showRenameDialog(item) })
         actions.add(I18n.t("删除快捷方式", "Delete Shortcut") to {
+            val oldIdx = shortcuts.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
             AppStore.deleteShortcut(this, item.id)
             refreshGrid()
+            qrConfigBtn.post {
+                if (shortcuts.isNotEmpty()) {
+                    val targetIdx = oldIdx.coerceIn(0, shortcuts.lastIndex)
+                    lastSelectedGridPos = targetIdx
+                    gridView.requestFocus()
+                    gridView.setSelection(targetIdx)
+                } else {
+                    applyDefaultHomeFocus()
+                }
+            }
             Toast.makeText(this, I18n.t("已移除快捷方式", "Shortcut removed"), Toast.LENGTH_SHORT).show()
         })
 
