@@ -35,26 +35,32 @@ import java.util.Locale
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private companion object {
-        const val INITIAL_BARS_TIMEOUT_MS = 6_000L
+        const val AUTO_HIDE_MS = 2_000L
         const val MANUAL_BAR_TIMEOUT_MS = 60_000L
-        const val BRIEF_HUD_TIMEOUT_MS = 4_000L
-        const val SEEK_RESUME_STAY_MS = 2_000L
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
         const val RESUME_WARMUP_PLAY_MS = 3_000L
         const val STALL_AUTORECOVER_MAX_RETRIES = 2
-        const val DOUBLE_BACK_INTERVAL_MS = 2_500L
+        const val DOUBLE_BACK_INTERVAL_MS = 2_000L
         const val SEEK_AUTO_PLAY_WINDOW_MS = 15_000L
         const val SEEK_AUTO_PLAY_COOLDOWN_MS = 800L
         const val SEEK_AUTO_PLAY_BUF_FALLBACK_MS = 3_000L
         const val SEEK_AUTO_PLAY_MAX_ATTEMPTS = 4
+        const val FIVE_MIN_STEP_MIN_DURATION_MS = 30 * 60_000
     }
 
     private enum class TopBarSource {
         NONE,
-        INITIAL,
+        PLAY_AUTO,
+        PAUSE_AUTO,
         UP_KEY,
         MENU_FOLLOW,
-        SEEK
+        SEEK_RESUME
+    }
+
+    private enum class BottomFocus {
+        NONE,
+        SEEKBAR,
+        CAPSULES
     }
 
     private enum class ResumeState {
@@ -95,15 +101,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var topClockText: TextView
     private val clockFmt = SimpleDateFormat("HH:mm", Locale.US)
     private lateinit var alertBanner: TextView
-    private lateinit var seekPreviewBox: LinearLayout
-    private lateinit var seekPreviewDelta: TextView
-    private lateinit var seekPreviewTarget: TextView
-    private lateinit var seekPreviewHint: TextView
 
-    // 底部精简控制栏
+    // 底部控制栏（支持完整态与贴底极简进度条态）
     private lateinit var hudLayout: LinearLayout
     private lateinit var titleText: TextView
     private lateinit var hintText: TextView
+    private lateinit var seekBubbleContainer: FrameLayout
+    private lateinit var seekBubbleText: TextView
+    private lateinit var seekRow: LinearLayout
     private lateinit var currentTimeText: TextView
     private lateinit var totalTimeText: TextView
     private lateinit var seekBar: SeekBar
@@ -116,12 +121,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var debugBtn: Button
     private lateinit var episodeBtn: Button
 
-    // 顶/底栏显隐、延迟续播状态机、跳转后自动起播与解码卡死自救
+    // 顶/底栏显隐、焦点分层、延迟续播状态机、跳转后自动起播与解码卡死自救
     private var topBarSource: TopBarSource = TopBarSource.NONE
-    private var awaitingSeekResume: Boolean = false
-    private var seekCommitTimeMs: Long = 0L
-    private var seekResumeLastPos: Int = -1
+    private var bottomFocus: BottomFocus = BottomFocus.NONE
+    private var hudCompactSeekMode: Boolean = false
+    private var hudFollowSeekResume: Boolean = false
+    private var awaitingPlaybackHide: Boolean = false
+    private var playbackHideCommitMs: Long = 0L
+    private var playbackHideLastPos: Int = -1
     private var lastBackPressMs: Long = 0L
+    private var playlistEnded: Boolean = false
 
     private var userPaused: Boolean = false
     private var isActivityPaused: Boolean = false
@@ -164,12 +173,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var selectedAudioMpIndex: Int = -1
     private var rawTrackSummary: String = ""
 
-    private var capsuleMode = false
+    // 快进/快退预览与跟随气泡状态
     private var isSeekPreviewing = false
+    private var seekOpenedCompactHud = false
     private var seekBasePosMs = 0
     private var seekAccumDeltaMs = 0
     private var seekHoldStartMs = 0L
     private var seekLastStepTickMs = 0L
+    private var lastBubbleTargetMs = 0
+    private var lastBubbleDurMs = 1
 
     private var autoNextRemainingSec = 0
     private var autoNextActive = false
@@ -178,14 +190,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private val handler = Handler(Looper.getMainLooper())
 
     private fun normalHintText(): String = I18n.t(
-        "确定:暂停  左右:快进退  上键:状态条  下键:进度/选中按钮  菜单:全展开  返回:隐藏/退出",
+        "确定:暂停  左右:快进退  上键:状态条  下键:选进度/设置  菜单:全展开  返回:隐藏/退出",
         "OK:Pause  L/R:Seek  Up:Stats  Down:Bar/Tools  Menu:All  Back:Hide/Exit"
     )
 
+    private fun seekBarFocusHintText(): String = I18n.t(
+        "进度条已选中：左右快进退  确定暂停  下键选设置栏  上键状态条  返回隐藏",
+        "Seekbar selected: L/R Seek  OK Pause  Down Tools  Up Stats  Back Hide"
+    )
+
+    private fun capsuleFocusHintText(): String = I18n.t(
+        "设置栏：左右选择  确定展开面板  上键退回进度条  菜单/返回隐藏",
+        "Tools: L/R select  OK open panel  Up Seekbar  Menu/Back hide"
+    )
+
     private val hideHudRunnable = Runnable {
-        if (mediaPlayer?.isPlaying == true && !capsuleMode && !isSeekPreviewing && !isTouchDraggingSeekBar) {
-            hudLayout.visibility = View.GONE
-            if (topBarSource == TopBarSource.MENU_FOLLOW || topBarSource == TopBarSource.INITIAL) {
+        if (bottomFocus != BottomFocus.CAPSULES &&
+            !isSeekPreviewing &&
+            !isTouchDraggingSeekBar &&
+            !autoNextActive &&
+            !playlistEnded
+        ) {
+            hideHudInternal()
+            if (topBarSource == TopBarSource.MENU_FOLLOW) {
                 hideTopBarInternal()
             }
         }
@@ -193,8 +220,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private val hideTopBarRunnable = Runnable {
         if (topBarSource == TopBarSource.UP_KEY ||
-            topBarSource == TopBarSource.INITIAL ||
-            topBarSource == TopBarSource.SEEK
+            topBarSource == TopBarSource.PLAY_AUTO ||
+            topBarSource == TopBarSource.PAUSE_AUTO ||
+            topBarSource == TopBarSource.SEEK_RESUME
         ) {
             hideTopBarInternal()
         }
@@ -222,8 +250,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             } else {
                 val nextName = playlist[nextIdx].name
                 alertBanner.text = I18n.t(
-                    "${autoNextRemainingSec} 秒后自动连播下一集：$nextName（确定立即播 / 返回取消）",
-                    "Next in ${autoNextRemainingSec}s: $nextName (OK to play / Back to cancel)"
+                    "${autoNextRemainingSec}秒后连播下一集：$nextName（确定播 / 返回取消）",
+                    "Next in ${autoNextRemainingSec}s: $nextName (OK / Back)"
                 )
                 alertBanner.visibility = View.VISIBLE
                 autoNextRemainingSec--
@@ -320,7 +348,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     )
                 }
 
-                checkSeekResumeAutoHide(mp, pos)
+                checkPlaybackResumeAutoHide(mp, pos)
             }
             updateTelemetryText()
             if (::panels.isInitialized && panels.isDebugOpen) {
@@ -422,10 +450,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 override fun mediaSummary(): String = buildCurrentMediaSummary()
 
                 override fun onBeforePanelOpen() {
-                    capsuleMode = false
-                    setCapsulesFocusable(false)
-                    hudLayout.visibility = View.GONE
-                    handler.removeCallbacks(hideHudRunnable)
+                    hideHudInternal()
                     if (topBarSource == TopBarSource.MENU_FOLLOW) {
                         hideTopBarInternal()
                     }
@@ -437,7 +462,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 override fun onEpisodeSelected(index: Int) = switchToEpisode(index)
                 override fun onSaveProgress() = saveCurrentProgressIfPrepared()
                 override fun onRenderSubtitles() = renderSubtitlesNow()
-                override fun showAlert(message: String, durationMs: Long) = showAlertBanner(message, durationMs)
+                override fun showAlert(message: String, durationMs: Long) = showAlertBanner(message)
             }
         )
         surfaceView.holder.addCallback(this)
@@ -458,7 +483,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 when {
                     panels.isOpen -> panels.close()
                     hasAnyBarVisible() -> hideAllBars()
-                    else -> showHudWithTimeout(MANUAL_BAR_TIMEOUT_MS)
+                    else -> showFullHud(BottomFocus.SEEKBAR, MANUAL_BAR_TIMEOUT_MS)
                 }
             }
         }
@@ -508,7 +533,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         topTelemetryContainer.addView(topTelemetryBar)
         topTelemetryContainer.addView(topClockText)
-        topBarSource = TopBarSource.INITIAL
+        topBarSource = TopBarSource.PLAY_AUTO
         rootLayout.addView(topTelemetryContainer)
 
         alertBanner = TextView(this).apply {
@@ -532,52 +557,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootLayout.addView(alertBanner)
 
-        seekPreviewBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#D910141C"), 12, UiKit.ACCENT_BLUE, 2)
-            setPadding(
-                UiKit.dp(this@PlayerActivity, 32),
-                UiKit.dp(this@PlayerActivity, 20),
-                UiKit.dp(this@PlayerActivity, 32),
-                UiKit.dp(this@PlayerActivity, 20)
-            )
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-            visibility = View.GONE
-        }
-        seekPreviewDelta = TextView(this).apply {
-            textSize = 28f
-            setTextColor(UiKit.ACCENT_BLUE)
-            gravity = Gravity.CENTER
-        }
-        seekPreviewTarget = TextView(this).apply {
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, UiKit.dp(this@PlayerActivity, 6), 0, UiKit.dp(this@PlayerActivity, 4))
-        }
-        seekPreviewHint = TextView(this).apply {
-            textSize = 12f
-            setTextColor(UiKit.TEXT_SECONDARY)
-            gravity = Gravity.CENTER
-        }
-        seekPreviewBox.addView(seekPreviewDelta)
-        seekPreviewBox.addView(seekPreviewTarget)
-        seekPreviewBox.addView(seekPreviewHint)
-        rootLayout.addView(seekPreviewBox)
-
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setBackgroundColor(Color.parseColor("#CC0F1115"))
             setPadding(
                 UiKit.dp(this@PlayerActivity, 32),
-                UiKit.dp(this@PlayerActivity, 16),
+                UiKit.dp(this@PlayerActivity, 14),
                 UiKit.dp(this@PlayerActivity, 32),
-                UiKit.dp(this@PlayerActivity, 20)
+                UiKit.dp(this@PlayerActivity, 18)
             )
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -599,13 +588,50 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             text = normalHintText()
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 10))
+            setPadding(0, UiKit.dp(this@PlayerActivity, 4), 0, UiKit.dp(this@PlayerActivity, 8))
         }
         hudLayout.addView(hintText)
 
-        val seekRow = LinearLayout(this).apply {
+        seekBubbleContainer = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiKit.dp(this@PlayerActivity, 4)
+            }
+            visibility = View.GONE
+        }
+        seekBubbleText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            isSingleLine = true
+            background = UiKit.roundedBg(this@PlayerActivity, Color.parseColor("#EB152236"), 6, UiKit.ACCENT_BLUE, 1)
+            setPadding(
+                UiKit.dp(this@PlayerActivity, 10),
+                UiKit.dp(this@PlayerActivity, 4),
+                UiKit.dp(this@PlayerActivity, 10),
+                UiKit.dp(this@PlayerActivity, 4)
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.CENTER_VERTICAL
+            )
+        }
+        seekBubbleContainer.addView(seekBubbleText)
+        hudLayout.addView(seekBubbleContainer)
+
+        seekRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                UiKit.dp(this@PlayerActivity, 8),
+                UiKit.dp(this@PlayerActivity, 4),
+                UiKit.dp(this@PlayerActivity, 8),
+                UiKit.dp(this@PlayerActivity, 4)
+            )
         }
 
         currentTimeText = TextView(this).apply {
@@ -623,7 +649,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        currentTimeText.text = MediaFormats.formatDuration(progress.toLong())
+                        val timeStr = MediaFormats.formatDuration(progress.toLong())
+                        currentTimeText.text = timeStr
+                        val dur = sb?.max?.coerceAtLeast(1) ?: 1
+                        updateSeekBubble(progress, dur, timeStr)
                     }
                 }
 
@@ -632,13 +661,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     cancelPendingAutoResume()
                     handler.removeCallbacks(hideHudRunnable)
                     if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
-                        awaitingSeekResume = false
-                        showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
+                        awaitingPlaybackHide = false
+                        showTopBar(TopBarSource.SEEK_RESUME, autoHideMs = 0L)
+                    }
+                    if (sb != null) {
+                        val p = sb.progress
+                        updateSeekBubble(p, sb.max.coerceAtLeast(1), MediaFormats.formatDuration(p.toLong()))
                     }
                 }
 
                 override fun onStopTrackingTouch(sb: SeekBar?) {
                     isTouchDraggingSeekBar = false
+                    hideSeekBubble()
                     val mp = mediaPlayer ?: return
                     if (!isPrepared || sb == null) return
                     val target = sb.progress.coerceIn(0, mp.duration.coerceAtLeast(0))
@@ -654,18 +688,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     )
                     PlaybackDebugRecorder.log("SEEKBAR", "target=$targetStr")
                     seekToPos(target)
-                    showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
-                    if (topBarSource == TopBarSource.SEEK) {
-                        handler.removeCallbacks(hideTopBarRunnable)
-                        if (!userPaused && !isActivityPaused) {
-                            awaitingSeekResume = true
-                            seekCommitTimeMs = now
-                            seekResumeLastPos = -1
-                        } else {
-                            awaitingSeekResume = false
-                            handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
-                        }
-                    }
+                    hudFollowSeekResume = true
+                    handler.removeCallbacks(hideHudRunnable)
+                    armPlaybackResumeAutoHide(now, withTopBar = true)
                 }
             })
         }
@@ -684,7 +709,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         capsuleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            setPadding(0, UiKit.dp(this@PlayerActivity, 12), 0, 0)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 10), 0, 0)
         }
 
         subTrackBtn = createCapsuleButton(I18n.t("字幕选择", "Subtitles")) { panels.open(PlayerPanelController.Mode.SUB_TRACK) }
@@ -719,6 +744,42 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val styleOpen = ::panels.isInitialized && panels.isStyleOpen
         val focusingAss = ::panels.isInitialized && panels.isFocusingAssScale()
         subtitles.renderNow(allowPreview = styleOpen, focusingAssScale = focusingAss)
+    }
+
+    // ==================== 跟随进度条的时间气泡 ====================
+
+    private fun updateSeekBubble(targetMs: Int, durMs: Int, text: String) {
+        lastBubbleTargetMs = targetMs
+        lastBubbleDurMs = durMs.coerceAtLeast(1)
+        seekBubbleText.text = text
+        seekBubbleContainer.visibility = View.VISIBLE
+        positionSeekBubbleNow()
+        seekBubbleContainer.post { positionSeekBubbleNow() }
+    }
+
+    private fun positionSeekBubbleNow() {
+        if (!::seekBubbleContainer.isInitialized || seekBubbleContainer.visibility != View.VISIBLE) return
+        val containerW = seekBubbleContainer.width
+        val barW = seekBar.width
+        if (containerW <= 0 || barW <= 0) return
+
+        val trackW = (barW - seekBar.paddingLeft - seekBar.paddingRight).coerceAtLeast(1)
+        val frac = (lastBubbleTargetMs.toFloat() / lastBubbleDurMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val thumbCenterX = seekBar.left + seekBar.paddingLeft + trackW * frac
+
+        seekBubbleText.measure(
+            View.MeasureSpec.makeMeasureSpec(containerW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val bubbleW = seekBubbleText.measuredWidth
+        val maxTx = (containerW - bubbleW).coerceAtLeast(0).toFloat()
+        seekBubbleText.translationX = (thumbCenterX - bubbleW / 2f).coerceIn(0f, maxTx)
+    }
+
+    private fun hideSeekBubble() {
+        if (::seekBubbleContainer.isInitialized) {
+            seekBubbleContainer.visibility = View.GONE
+        }
     }
 
     // ==================== 诊断摘要辅助 ====================
@@ -789,14 +850,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             lastPosChangeTimeMs = now
             stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
             PlaybackDebugRecorder.log("AUTO_PLAY", "reason=$reason attempt=$seekAutoPlayAttempts")
-            if (hudLayout.visibility == View.VISIBLE) {
-                showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
-            }
-            if (topBarSource == TopBarSource.SEEK) {
-                awaitingSeekResume = true
-                seekCommitTimeMs = now
-                seekResumeLastPos = -1
+            if (topBarSource == TopBarSource.SEEK_RESUME || hudFollowSeekResume) {
+                awaitingPlaybackHide = true
+                playbackHideCommitMs = now
+                playbackHideLastPos = -1
                 handler.removeCallbacks(hideTopBarRunnable)
+                if (hudFollowSeekResume) handler.removeCallbacks(hideHudRunnable)
             }
         } catch (e: Exception) {
             PlaybackDebugRecorder.log("AUTO_PLAY_ERR", "reason=$reason err=${e.javaClass.simpleName}:${e.message}")
@@ -825,17 +884,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     seekToPos(target)
                     showAlertBanner(
                         I18n.t(
-                            "正在续播至 ${MediaFormats.formatDuration(target.toLong())}...",
-                            "Resuming to ${MediaFormats.formatDuration(target.toLong())}..."
-                        ),
-                        4_000L
+                            "正在续播至 ${MediaFormats.formatDuration(target.toLong())}",
+                            "Resuming to ${MediaFormats.formatDuration(target.toLong())}"
+                        )
                     )
-                    if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
-                        showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
-                        awaitingSeekResume = true
-                        seekCommitTimeMs = now
-                        seekResumeLastPos = -1
-                    }
+                    armPlaybackResumeAutoHide(now, withTopBar = true)
                 }
             }
 
@@ -859,7 +912,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             notes.add(pendingResumeDelayNote)
                             pendingResumeDelayNote = ""
                         }
-                        showAlertBanner(notes.joinToString(" · "), 3_000L)
+                        showAlertBanner(notes.joinToString(" · "))
                         disableSystemSubtitlesOnce(mp)
                     }
                 }
@@ -948,16 +1001,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             "attempt=$autoRecoverAttempts tier=${profile.tierTag} deliv=${deliveredSinceStall / (1024L * 1024L)}M buf=${bufferedNow / (1024L * 1024L)}M from=${MediaFormats.formatDuration(pos.toLong())} to=${MediaFormats.formatDuration(target.toLong())}"
         )
         seekToPos(target, preferNextSync = true)
-        showAlertBanner(
-            I18n.t("检测到解码卡顿，已自动微调恢复...", "Decoder stall detected, auto-recovering..."),
-            2_500L
-        )
-        if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
-            showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
-            awaitingSeekResume = true
-            seekCommitTimeMs = now
-            seekResumeLastPos = -1
-        }
+        showAlertBanner(I18n.t("解码卡顿，已自动恢复", "Stall detected, recovering..."))
+        armPlaybackResumeAutoHide(now, withTopBar = true)
     }
 
     private fun cancelPendingAutoResume() {
@@ -979,17 +1024,96 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         PlaybackDebugRecorder.log("DISABLE_SYS_SUB", detail)
     }
 
-    // ==================== 顶/底栏统一显隐控制 ====================
+    // ==================== 顶/底栏统一显隐与焦点分层控制 ====================
 
     private fun hasAnyBarVisible(): Boolean {
-        return capsuleMode ||
+        return bottomFocus != BottomFocus.NONE ||
             hudLayout.visibility == View.VISIBLE ||
             topTelemetryContainer.visibility == View.VISIBLE
     }
 
+    private fun applyHudVisualMode(compact: Boolean) {
+        hudCompactSeekMode = compact
+        if (compact) {
+            hudLayout.setBackgroundColor(Color.parseColor("#B80F1115"))
+            hudLayout.setPadding(
+                UiKit.dp(this, 24),
+                UiKit.dp(this, 6),
+                UiKit.dp(this, 24),
+                UiKit.dp(this, 10)
+            )
+            titleText.visibility = View.GONE
+            hintText.visibility = View.GONE
+            capsuleRow.visibility = View.GONE
+        } else {
+            hudLayout.setBackgroundColor(Color.parseColor("#CC0F1115"))
+            hudLayout.setPadding(
+                UiKit.dp(this, 32),
+                UiKit.dp(this, 14),
+                UiKit.dp(this, 32),
+                UiKit.dp(this, 18)
+            )
+            titleText.visibility = View.VISIBLE
+            hintText.visibility = View.VISIBLE
+            capsuleRow.visibility = View.VISIBLE
+        }
+    }
+
+    private fun applyBottomFocusVisual(focus: BottomFocus) {
+        bottomFocus = focus
+        when (focus) {
+            BottomFocus.NONE -> {
+                setCapsulesFocusable(false)
+                seekRow.background = null
+                hintText.text = normalHintText()
+            }
+            BottomFocus.SEEKBAR -> {
+                setCapsulesFocusable(false)
+                seekRow.background = UiKit.roundedBg(this, Color.parseColor("#243B82F6"), 8, UiKit.ACCENT_BLUE, 2)
+                hintText.text = seekBarFocusHintText()
+            }
+            BottomFocus.CAPSULES -> {
+                seekRow.background = null
+                setCapsulesFocusable(true)
+                hintText.text = capsuleFocusHintText()
+                subTrackBtn.requestFocus()
+            }
+        }
+    }
+
+    private fun showFullHud(focus: BottomFocus, autoHideMs: Long) {
+        if (::panels.isInitialized && panels.isOpen) return
+        hudFollowSeekResume = false
+        applyHudVisualMode(compact = false)
+        hudLayout.visibility = View.VISIBLE
+        applyBottomFocusVisual(focus)
+        handler.removeCallbacks(hideHudRunnable)
+        if (autoHideMs > 0L && focus != BottomFocus.CAPSULES && !isSeekPreviewing && !isTouchDraggingSeekBar) {
+            handler.postDelayed(hideHudRunnable, autoHideMs)
+        }
+    }
+
+    private fun showCompactSeekHud() {
+        if (::panels.isInitialized && panels.isOpen) return
+        hudFollowSeekResume = false
+        applyHudVisualMode(compact = true)
+        applyBottomFocusVisual(BottomFocus.NONE)
+        hudLayout.visibility = View.VISIBLE
+        handler.removeCallbacks(hideHudRunnable)
+    }
+
+    private fun hideHudInternal() {
+        handler.removeCallbacks(hideHudRunnable)
+        hudFollowSeekResume = false
+        hudCompactSeekMode = false
+        hideSeekBubble()
+        applyBottomFocusVisual(BottomFocus.NONE)
+        hudLayout.visibility = View.GONE
+    }
+
     private fun showTopBar(source: TopBarSource, autoHideMs: Long = 0L) {
-        if (source != TopBarSource.SEEK) {
-            awaitingSeekResume = false
+        if (source != TopBarSource.SEEK_RESUME && source != TopBarSource.PLAY_AUTO) {
+            if (!hudFollowSeekResume) awaitingPlaybackHide = false
         }
         topBarSource = source
         topTelemetryContainer.visibility = View.VISIBLE
@@ -1002,73 +1126,104 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun hideTopBarInternal() {
         handler.removeCallbacks(hideTopBarRunnable)
-        awaitingSeekResume = false
+        if (!hudFollowSeekResume) awaitingPlaybackHide = false
         topBarSource = TopBarSource.NONE
         topTelemetryContainer.visibility = View.GONE
     }
 
-    private fun showInitialBars() {
-        if (panels.isOpen) return
-        capsuleMode = false
-        setCapsulesFocusable(false)
-        hintText.text = normalHintText()
-        hudLayout.visibility = View.VISIBLE
-        showTopBar(TopBarSource.INITIAL, INITIAL_BARS_TIMEOUT_MS)
-        handler.removeCallbacks(hideHudRunnable)
-        if (!isSeekPreviewing && !isTouchDraggingSeekBar) {
-            handler.postDelayed(hideHudRunnable, INITIAL_BARS_TIMEOUT_MS)
-        }
-    }
-
-    private fun showHudWithTimeout(timeoutMs: Long) {
-        if (panels.isOpen) return
-        hudLayout.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHudRunnable)
-        if (!capsuleMode && !isSeekPreviewing && !isTouchDraggingSeekBar && mediaPlayer?.isPlaying == true) {
-            handler.postDelayed(hideHudRunnable, timeoutMs)
-        }
-    }
-
     private fun hideAllBars() {
-        capsuleMode = false
-        setCapsulesFocusable(false)
-        hintText.text = normalHintText()
-        handler.removeCallbacks(hideHudRunnable)
-        hudLayout.visibility = View.GONE
+        playlistEnded = false
+        hideHudInternal()
         hideTopBarInternal()
     }
 
-    private fun checkSeekResumeAutoHide(mp: MediaPlayer, pos: Int) {
-        if (!awaitingSeekResume || topBarSource != TopBarSource.SEEK) return
+    /**
+     * 启动「正常播放恢复后 2 秒隐藏」检测（用于顶栏，以及快进/拖动时的底栏同步退场）。
+     */
+    private fun armPlaybackResumeAutoHide(
+        now: Long,
+        withTopBar: Boolean,
+        topSource: TopBarSource = TopBarSource.SEEK_RESUME
+    ) {
+        if (withTopBar && topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+            showTopBar(topSource, autoHideMs = 0L)
+        }
+        val manageTop = topBarSource == TopBarSource.SEEK_RESUME || topBarSource == TopBarSource.PLAY_AUTO
+        if (!manageTop && !hudFollowSeekResume) return
+        if (!userPaused && !isActivityPaused) {
+            awaitingPlaybackHide = true
+            playbackHideCommitMs = now
+            playbackHideLastPos = -1
+            if (manageTop) handler.removeCallbacks(hideTopBarRunnable)
+            if (hudFollowSeekResume) handler.removeCallbacks(hideHudRunnable)
+        } else {
+            awaitingPlaybackHide = false
+            if (manageTop) {
+                handler.removeCallbacks(hideTopBarRunnable)
+                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
+            if (hudFollowSeekResume) {
+                handler.removeCallbacks(hideHudRunnable)
+                handler.postDelayed(hideHudRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
+        }
+    }
+
+    private fun checkPlaybackResumeAutoHide(mp: MediaPlayer, pos: Int) {
+        if (!awaitingPlaybackHide) return
+        val manageTop = topBarSource == TopBarSource.SEEK_RESUME || topBarSource == TopBarSource.PLAY_AUTO
+        val manageHud = hudFollowSeekResume && hudLayout.visibility == View.VISIBLE
+        if (!manageTop && !manageHud) {
+            awaitingPlaybackHide = false
+            return
+        }
+
         val playing = try { mp.isPlaying } catch (_: Exception) { false }
         if (pos < 0 || (!playing && (!seekAutoPlayPending || userPaused || isActivityPaused))) {
-            awaitingSeekResume = false
-            handler.removeCallbacks(hideTopBarRunnable)
-            handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            awaitingPlaybackHide = false
+            if (manageTop) {
+                handler.removeCallbacks(hideTopBarRunnable)
+                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
+            if (manageHud) {
+                handler.removeCallbacks(hideHudRunnable)
+                handler.postDelayed(hideHudRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+            }
             return
         }
         if (!playing) return
         val now = System.currentTimeMillis()
-        if (now - seekCommitTimeMs < 350L) return
+        if (now - playbackHideCommitMs < 350L) return
 
+        // 自动续播预热 3 秒期间与尚未落到目标点之前，保持顶栏显示
+        if (resumeState == ResumeState.WAIT_PLAY_3S) {
+            playbackHideLastPos = -1
+            return
+        }
         if (resumeState == ResumeState.SEEKING &&
             pos < (pendingResumeTargetMs - 20_000).coerceAtLeast(0)
         ) {
-            seekResumeLastPos = -1
+            playbackHideLastPos = -1
             return
         }
 
-        if (seekResumeLastPos < 0) {
-            seekResumeLastPos = pos
+        if (playbackHideLastPos < 0) {
+            playbackHideLastPos = pos
             return
         }
-        val delta = pos - seekResumeLastPos
+        val delta = pos - playbackHideLastPos
         if (delta in 150..2500) {
-            awaitingSeekResume = false
-            handler.removeCallbacks(hideTopBarRunnable)
-            handler.postDelayed(hideTopBarRunnable, SEEK_RESUME_STAY_MS)
+            awaitingPlaybackHide = false
+            if (manageTop) {
+                handler.removeCallbacks(hideTopBarRunnable)
+                handler.postDelayed(hideTopBarRunnable, AUTO_HIDE_MS)
+            }
+            if (manageHud) {
+                handler.removeCallbacks(hideHudRunnable)
+                handler.postDelayed(hideHudRunnable, AUTO_HIDE_MS)
+            }
         } else if (delta < 0 || delta > 2500) {
-            seekResumeLastPos = pos
+            playbackHideLastPos = pos
         }
     }
 
@@ -1095,26 +1250,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun enterCapsuleMode(showTopWithMenu: Boolean) {
-        if (panels.isOpen) panels.close()
-        capsuleMode = true
-        hudLayout.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHudRunnable)
+        if (::panels.isInitialized && panels.isOpen) panels.close()
         if (showTopWithMenu) {
             showTopBar(TopBarSource.MENU_FOLLOW, autoHideMs = 0L)
         }
-        setCapsulesFocusable(true)
-        hintText.text = I18n.t(
-            "设置栏：左右选择，确定展开面板，上键取消选中，菜单/返回隐藏",
-            "Tools: L/R select, OK open panel, Up unfocus, Menu/Back hide"
-        )
-        subTrackBtn.requestFocus()
-    }
-
-    private fun exitCapsuleModeToHud() {
-        capsuleMode = false
-        setCapsulesFocusable(false)
-        hintText.text = normalHintText()
-        showHudWithTimeout(MANUAL_BAR_TIMEOUT_MS)
+        showFullHud(BottomFocus.CAPSULES, autoHideMs = 0L)
     }
 
     // ==================== 播放生命周期 ====================
@@ -1163,8 +1303,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         )
         PlaybackDebugRecorder.log("OPEN", "source=${shortcut.type.name} likelyResume=$likelyResume")
 
-        hudLayout.visibility = View.VISIBLE
-        showTopBar(TopBarSource.INITIAL, autoHideMs = 0L)
+        showFullHud(BottomFocus.NONE, autoHideMs = 0L)
+        showTopBar(TopBarSource.PLAY_AUTO, autoHideMs = 0L)
 
         val curPath = filePath
         val curName = fileName
@@ -1219,8 +1359,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         hintText.text = I18n.t(
-            "正在连接 ${shortcut.type.displayName} 并启动自适应缓冲代理...",
-            "Connecting to ${shortcut.type.displayName} & starting adaptive cache..."
+            "正在连接 ${shortcut.type.displayName} 并启动缓冲代理...",
+            "Connecting to ${shortcut.type.displayName} & starting cache..."
         )
         Thread {
             try {
@@ -1334,11 +1474,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         if (isRemoteSource) {
                             AdaptiveCacheProxy.reportPlayerBufferingStall()
                         }
-                        if (topBarSource == TopBarSource.SEEK && !isSeekPreviewing && resumeState != ResumeState.WAIT_PLAY_3S) {
-                            awaitingSeekResume = true
-                            seekCommitTimeMs = now
-                            seekResumeLastPos = -1
-                            handler.removeCallbacks(hideTopBarRunnable)
+                        if ((topBarSource == TopBarSource.SEEK_RESUME || topBarSource == TopBarSource.PLAY_AUTO || hudFollowSeekResume) &&
+                            !isSeekPreviewing &&
+                            resumeState != ResumeState.WAIT_PLAY_3S
+                        ) {
+                            awaitingPlaybackHide = true
+                            playbackHideCommitMs = now
+                            playbackHideLastPos = -1
+                            if (topBarSource == TopBarSource.SEEK_RESUME || topBarSource == TopBarSource.PLAY_AUTO) {
+                                handler.removeCallbacks(hideTopBarRunnable)
+                            }
+                            if (hudFollowSeekResume) {
+                                handler.removeCallbacks(hideHudRunnable)
+                            }
                         }
                     }
                     MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
@@ -1356,6 +1504,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             mp.setOnPreparedListener { player ->
                 isPrepared = true
                 isPlayerBuffering = false
+                playlistEnded = false
                 videoWidth = player.videoWidth
                 videoHeight = player.videoHeight
                 applyAspectRatio()
@@ -1379,7 +1528,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     if (saved.subtitleDelayMs != 0L) {
                         subtitles.restoreDelayMs(saved.subtitleDelayMs)
                         pendingResumeDelayNote = I18n.t(
-                            "已沿用${subtitles.formatSyncLabel(subtitles.delayMs)}",
+                            "沿用${subtitles.formatSyncLabel(subtitles.delayMs)}",
                             "Restored ${subtitles.formatSyncLabel(subtitles.delayMs)}"
                         )
                     }
@@ -1403,19 +1552,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 handler.post(tickRunnable)
                 handler.post(subtitleTickRunnable)
 
+                // 底部统一 2 秒自动隐藏；顶部在正常播放后 2 秒隐藏
+                showFullHud(BottomFocus.NONE, AUTO_HIDE_MS)
+
                 if (resumeTarget > 0) {
                     resumeState = ResumeState.WAIT_PLAY_3S
                     pendingResumeTargetMs = resumeTarget
                     resumeWarmupBasePosMs = -1
-                    hudLayout.visibility = View.VISIBLE
-                    showHudWithTimeout(INITIAL_BARS_TIMEOUT_MS)
-                    showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
+                    armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.SEEK_RESUME)
                     showAlertBanner(
                         I18n.t(
-                            "即将于 3 秒后自动续播至 ${MediaFormats.formatDuration(resumeTarget.toLong())}",
-                            "Auto-resuming to ${MediaFormats.formatDuration(resumeTarget.toLong())} in 3s..."
-                        ),
-                        4_500L
+                            "3秒后自动续播至 ${MediaFormats.formatDuration(resumeTarget.toLong())}",
+                            "Auto-resuming to ${MediaFormats.formatDuration(resumeTarget.toLong())} in 3s"
+                        )
                     )
                 } else {
                     resumeState = ResumeState.NONE
@@ -1424,7 +1573,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         showAlertBanner(pendingResumeDelayNote)
                         pendingResumeDelayNote = ""
                     }
-                    showInitialBars()
+                    armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.PLAY_AUTO)
                     handler.postDelayed({
                         val p = mediaPlayer
                         if (isPrepared && p != null) disableSystemSubtitlesOnce(p)
@@ -1441,8 +1590,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (playlistIndex + 1 < playlist.size) {
                     startAutoNextCountdown()
                 } else {
-                    hudLayout.visibility = View.VISIBLE
-                    showAlertBanner(I18n.t("当前目录已全部播放完毕", "Finished playing all videos in folder"))
+                    playlistEnded = true
+                    showFullHud(BottomFocus.NONE, autoHideMs = 0L)
+                    showAlertBanner(I18n.t("当前目录已全部播放完毕", "Finished playing all videos"))
                 }
             }
 
@@ -1766,7 +1916,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        if (capsuleMode) {
+        if (bottomFocus == BottomFocus.CAPSULES) {
             return when (keyCode) {
                 KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
                     hideAllBars()
@@ -1774,7 +1924,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    exitCapsuleModeToHud()
+                    showFullHud(BottomFocus.SEEKBAR, MANUAL_BAR_TIMEOUT_MS)
                     true
                 }
                 else -> super.onKeyDown(keyCode, event)
@@ -1786,7 +1936,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_SPACE -> {
-                togglePlayPause()
+                if (isSeekPreviewing) {
+                    commitSeekPreview()
+                } else {
+                    togglePlayPause()
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT,
@@ -1800,6 +1954,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
+                // 独立功能：随时开关顶部状态条（手动查看档 60 秒）
                 if (topTelemetryContainer.visibility == View.VISIBLE) {
                     hideTopBarInternal()
                 } else {
@@ -1808,14 +1963,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (hudLayout.visibility != View.VISIBLE) {
-                    showHudWithTimeout(MANUAL_BAR_TIMEOUT_MS)
+                if (isSeekPreviewing) {
+                    cancelSeekPreview()
+                }
+                if (hudLayout.visibility != View.VISIBLE || hudCompactSeekMode || bottomFocus == BottomFocus.NONE) {
+                    showFullHud(BottomFocus.SEEKBAR, MANUAL_BAR_TIMEOUT_MS)
                 } else {
                     enterCapsuleMode(showTopWithMenu = false)
                 }
                 true
             }
             KeyEvent.KEYCODE_MENU -> {
+                if (isSeekPreviewing) {
+                    cancelSeekPreview()
+                }
                 enterCapsuleMode(showTopWithMenu = true)
                 true
             }
@@ -1833,8 +1994,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         } else {
                             lastBackPressMs = now
                             showAlertBanner(
-                                I18n.t("再按一次返回键退出播放", "Press Back again to exit playback"),
-                                DOUBLE_BACK_INTERVAL_MS
+                                I18n.t("再按一次返回键退出播放", "Press Back again to exit")
                             )
                         }
                     }
@@ -1847,7 +2007,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (::panels.isInitialized && panels.handleKeyUp(keyCode)) return true
-        if ((!::panels.isInitialized || !panels.isOpen) && !capsuleMode && isSeekPreviewing && (
+        if ((!::panels.isInitialized || !panels.isOpen) &&
+            bottomFocus != BottomFocus.CAPSULES &&
+            isSeekPreviewing && (
                 keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                 keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
                 keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
@@ -1858,6 +2020,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             return true
         }
         return super.onKeyUp(keyCode, event)
+    }
+
+    // ==================== 4 档阶梯快进/快退 + 贴底极简进度条 ====================
+
+    private fun formatStepLabel(stepMs: Int): String = when (stepMs) {
+        300_000 -> I18n.t("5分", "5m")
+        60_000 -> I18n.t("1分", "1m")
+        30_000 -> I18n.t("30秒", "30s")
+        else -> I18n.t("10秒", "10s")
     }
 
     private fun handleSeekKeyStep(direction: Int, repeatCount: Int) {
@@ -1871,44 +2042,71 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val now = System.currentTimeMillis()
         if (!isSeekPreviewing) {
             isSeekPreviewing = true
-            seekBasePosMs = mp.currentPosition
+            seekBasePosMs = mp.currentPosition.coerceIn(0, dur)
             seekAccumDeltaMs = 0
             seekHoldStartMs = now
             seekLastStepTickMs = 0L
-        }
 
-        if (repeatCount > 0 && now - seekLastStepTickMs < 150) return
-        seekLastStepTickMs = now
+            val alreadyShowingFullHud = hudLayout.visibility == View.VISIBLE && !hudCompactSeekMode
+            seekOpenedCompactHud = !alreadyShowingFullHud
+            if (seekOpenedCompactHud) {
+                showCompactSeekHud()
+            } else {
+                hudFollowSeekResume = false
+                handler.removeCallbacks(hideHudRunnable)
+            }
+            // 方案 B：快进/快退同步显示顶部状态条
+            if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+                awaitingPlaybackHide = false
+                showTopBar(TopBarSource.SEEK_RESUME, autoHideMs = 0L)
+            }
+        }
 
         val heldMs = now - seekHoldStartMs
-        val stepMs = when {
-            heldMs >= 3000L -> 60_000
-            heldMs >= 1200L -> 30_000
-            else -> 10_000
+        val allow5Min = dur >= FIVE_MIN_STEP_MIN_DURATION_MS
+        val stepMs: Int
+        val minIntervalMs: Long
+        when {
+            allow5Min && heldMs >= 4_800L -> {
+                stepMs = 300_000
+                minIntervalMs = 320L
+            }
+            heldMs >= 2_800L -> {
+                stepMs = 60_000
+                minIntervalMs = 150L
+            }
+            heldMs >= 1_200L -> {
+                stepMs = 30_000
+                minIntervalMs = 150L
+            }
+            else -> {
+                stepMs = 10_000
+                minIntervalMs = 150L
+            }
         }
+
+        if (repeatCount > 0 && now - seekLastStepTickMs < minIntervalMs) return
+        seekLastStepTickMs = now
 
         val proposedTarget = (seekBasePosMs + seekAccumDeltaMs + direction * stepMs).coerceIn(0, dur)
         seekAccumDeltaMs = proposedTarget - seekBasePosMs
 
         val absDelta = kotlin.math.abs(seekAccumDeltaMs)
-        val signLabel = if (seekAccumDeltaMs >= 0) I18n.t("快进 +", "FF +") else I18n.t("快退 -", "RW -")
-        seekPreviewDelta.text = "$signLabel${MediaFormats.formatDuration(absDelta.toLong())}"
-        seekPreviewTarget.text = "${MediaFormats.formatDuration(proposedTarget.toLong())} / ${MediaFormats.formatDuration(dur.toLong())}"
-        seekPreviewHint.text = I18n.t(
-            "松手立即跳转 · 当前步进 ${stepMs / 1000}秒（按返回取消）",
-            "Release to seek · Step ${stepMs / 1000}s (Back to cancel)"
-        )
-        seekPreviewBox.visibility = View.VISIBLE
+        val sign = if (seekAccumDeltaMs >= 0) "+" else "-"
+        val targetStr = MediaFormats.formatDuration(proposedTarget.toLong())
+        val deltaStr = MediaFormats.formatDuration(absDelta.toLong())
+        val stepTag = formatStepLabel(stepMs)
 
-        if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
-            awaitingSeekResume = false
-            showTopBar(TopBarSource.SEEK, autoHideMs = 0L)
-        }
-        if (hudLayout.visibility == View.VISIBLE) {
-            handler.removeCallbacks(hideHudRunnable)
-        }
         seekBar.progress = proposedTarget
-        currentTimeText.text = MediaFormats.formatDuration(proposedTarget.toLong())
+        currentTimeText.text = targetStr
+        updateSeekBubble(proposedTarget, dur, "$targetStr ($sign$deltaStr · $stepTag)")
+
+        if (!hudCompactSeekMode) {
+            hintText.text = I18n.t(
+                "松手立即跳转 · 当前步进 $stepTag（按返回取消）",
+                "Release to seek · Step $stepTag (Back to cancel)"
+            )
+        }
 
         handler.removeCallbacks(commitSeekFallbackRunnable)
         handler.postDelayed(commitSeekFallbackRunnable, 1500)
@@ -1921,7 +2119,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val target = (seekBasePosMs + seekAccumDeltaMs).coerceIn(0, dur)
         val now = System.currentTimeMillis()
         isSeekPreviewing = false
-        seekPreviewBox.visibility = View.GONE
+        hideSeekBubble()
+
+        if (!hudCompactSeekMode) {
+            hintText.text = if (bottomFocus == BottomFocus.SEEKBAR) seekBarFocusHintText() else normalHintText()
+        }
+
         if (isPrepared && mp != null) {
             userPaused = false
             autoRecoverAttempts = 0
@@ -1936,62 +2139,75 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             )
             seekToPos(target)
         }
-        if (hudLayout.visibility == View.VISIBLE) {
-            showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
-        }
-        if (topBarSource == TopBarSource.SEEK) {
-            handler.removeCallbacks(hideTopBarRunnable)
-            if (!userPaused && !isActivityPaused) {
-                awaitingSeekResume = true
-                seekCommitTimeMs = now
-                seekResumeLastPos = -1
-            } else {
-                awaitingSeekResume = false
-                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
-            }
-        }
+
+        // 无论从精简态还是完整底栏发起快进，松手后均在恢复正常播放满 2 秒时顶/底栏同步退场
+        hudFollowSeekResume = true
+        handler.removeCallbacks(hideHudRunnable)
+        armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.SEEK_RESUME)
     }
 
     private fun cancelSeekPreview() {
         handler.removeCallbacks(commitSeekFallbackRunnable)
         isSeekPreviewing = false
-        seekPreviewBox.visibility = View.GONE
-        if (hudLayout.visibility == View.VISIBLE) {
-            showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+        hideSeekBubble()
+
+        val curPos = mediaPlayer?.let {
+            if (isPrepared) try { it.currentPosition } catch (_: Exception) { seekBasePosMs } else seekBasePosMs
+        } ?: seekBasePosMs
+        seekBar.progress = curPos.coerceAtLeast(0)
+        currentTimeText.text = MediaFormats.formatDuration(curPos.coerceAtLeast(0).toLong())
+
+        if (seekOpenedCompactHud) {
+            hideHudInternal()
+        } else {
+            hudFollowSeekResume = false
+            applyBottomFocusVisual(if (bottomFocus == BottomFocus.SEEKBAR) BottomFocus.SEEKBAR else BottomFocus.NONE)
+            handler.removeCallbacks(hideHudRunnable)
+            handler.postDelayed(
+                hideHudRunnable,
+                if (bottomFocus == BottomFocus.SEEKBAR) MANUAL_BAR_TIMEOUT_MS else AUTO_HIDE_MS
+            )
         }
-        if (topBarSource == TopBarSource.SEEK) {
-            awaitingSeekResume = false
-            handler.removeCallbacks(hideTopBarRunnable)
-            handler.postDelayed(hideTopBarRunnable, SEEK_RESUME_STAY_MS)
+        if (topBarSource == TopBarSource.SEEK_RESUME) {
+            hideTopBarInternal()
         }
     }
 
     private fun togglePlayPause() {
         val mp = mediaPlayer ?: return
         if (!isPrepared) return
+        val now = System.currentTimeMillis()
         if (mp.isPlaying) {
             mp.pause()
             userPaused = true
             seekAutoPlayPending = false
+            awaitingPlaybackHide = false
             PlaybackDebugRecorder.log("PAUSE")
             saveCurrentProgressIfPrepared()
-            handler.removeCallbacks(hideHudRunnable)
-            hudLayout.visibility = View.VISIBLE
-            if (topBarSource == TopBarSource.SEEK && awaitingSeekResume) {
-                awaitingSeekResume = false
-                handler.removeCallbacks(hideTopBarRunnable)
-                handler.postDelayed(hideTopBarRunnable, SEEK_FALLBACK_TIMEOUT_MS)
+
+            // 暂停：顶栏 + 已暂停提示 + 完整底栏同步显示，2 秒后一起隐藏（方案 1）
+            showFullHud(BottomFocus.NONE, AUTO_HIDE_MS)
+            if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+                showTopBar(TopBarSource.PAUSE_AUTO, AUTO_HIDE_MS)
             }
-            showAlertBanner(I18n.t("已暂停", "Paused"), 3_000L)
+            showAlertBanner(I18n.t("已暂停", "Paused"))
         } else {
             mp.start()
             userPaused = false
             seekAutoPlayPending = false
             PlaybackDebugRecorder.log("RESUME")
-            lastPosChangeTimeMs = System.currentTimeMillis()
+            lastPosChangeTimeMs = now
             stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
-            showAlertBanner(I18n.t("继续播放", "Resumed"), 1_500L)
-            showHudWithTimeout(BRIEF_HUD_TIMEOUT_MS)
+
+            // 从暂停恢复播放：底栏不显示（若正亮着则立即隐藏），顶栏与继续播放提示正常播放后 2 秒隐藏
+            if (hudLayout.visibility == View.VISIBLE) {
+                hideHudInternal()
+                if (topBarSource == TopBarSource.MENU_FOLLOW) {
+                    hideTopBarInternal()
+                }
+            }
+            armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.PLAY_AUTO)
+            showAlertBanner(I18n.t("继续播放", "Resumed"))
         }
     }
 
@@ -2107,12 +2323,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         )
     }
 
-    private fun showAlertBanner(msg: String, durationMs: Long = 4500L) {
+    private fun showAlertBanner(msg: String) {
         if (autoNextActive) return
         alertBanner.text = msg
         alertBanner.visibility = View.VISIBLE
         handler.removeCallbacks(hideAlertRunnable)
-        handler.postDelayed(hideAlertRunnable, durationMs)
+        handler.postDelayed(hideAlertRunnable, AUTO_HIDE_MS)
     }
 
     private fun releaseAll(saveProgress: Boolean) {
@@ -2128,10 +2344,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         isPrepared = false
         isSeekPreviewing = false
+        seekOpenedCompactHud = false
         autoNextActive = false
+        playlistEnded = false
         topBarSource = TopBarSource.NONE
-        awaitingSeekResume = false
-        seekResumeLastPos = -1
+        bottomFocus = BottomFocus.NONE
+        hudCompactSeekMode = false
+        hudFollowSeekResume = false
+        awaitingPlaybackHide = false
+        playbackHideLastPos = -1
         lastBackPressMs = 0L
         userPaused = false
         isPlayerBuffering = false
@@ -2157,6 +2378,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         autoRecoverAnchorPosMs = -1
         cachedTracksSummary = "-"
         isTouchDraggingSeekBar = false
+        hideSeekBubble()
         handler.removeCallbacksAndMessages(null)
         mediaPlayer?.apply {
             try { stop() } catch (_: Exception) {}
@@ -2176,6 +2398,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         isActivityPaused = true
         userPaused = true
         seekAutoPlayPending = false
+        if (isSeekPreviewing) {
+            handler.removeCallbacks(commitSeekFallbackRunnable)
+            isSeekPreviewing = false
+            hideSeekBubble()
+        }
         saveCurrentProgressIfPrepared()
         if (isPrepared && mediaPlayer?.isPlaying == true) {
             mediaPlayer?.pause()
