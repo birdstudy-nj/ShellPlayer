@@ -13,6 +13,14 @@ val defaultTmdbKey = (System.getenv("DEFAULT_TMDB_API_KEY") ?: "")
     .trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
+val statsEndpoint = (System.getenv("STATS_ENDPOINT") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+val statsAppKey = (System.getenv("STATS_APP_KEY") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.mytv.player"
@@ -27,6 +35,8 @@ android {
         multiDexEnabled = true
 
         buildConfigField("String", "DEFAULT_TMDB_API_KEY", "\"$defaultTmdbKey\"")
+        buildConfigField("String", "STATS_ENDPOINT", "\"$statsEndpoint\"")
+        buildConfigField("String", "STATS_APP_KEY", "\"$statsAppKey\"")
     }
 
     buildFeatures {
