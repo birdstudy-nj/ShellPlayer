@@ -38,7 +38,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val AUTO_HIDE_MS = 2_000L
         const val MANUAL_BAR_TIMEOUT_MS = 60_000L
         const val SEEK_FALLBACK_TIMEOUT_MS = 6_000L
-        const val RESUME_WARMUP_PLAY_MS = 3_000L
+        const val RESUME_WARMUP_PLAY_MS = 2_000L
         const val STALL_AUTORECOVER_MAX_RETRIES = 2
         const val DOUBLE_BACK_INTERVAL_MS = 2_000L
         const val SEEK_AUTO_PLAY_WINDOW_MS = 15_000L
@@ -870,7 +870,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     resumeWarmupBasePosMs = pos
                 }
                 val playedMs = (pos - resumeWarmupBasePosMs).coerceAtLeast(0)
-                if (pos >= RESUME_WARMUP_PLAY_MS && playedMs >= 2_400) {
+                if (pos >= RESUME_WARMUP_PLAY_MS && playedMs >= 1_500) {
                     val now = System.currentTimeMillis()
                     resumeState = ResumeState.SEEKING
                     resumeSeekIssuedAtMs = now
@@ -1562,8 +1562,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.SEEK_RESUME)
                     showAlertBanner(
                         I18n.t(
-                            "3秒后自动续播至 ${MediaFormats.formatDuration(resumeTarget.toLong())}",
-                            "Auto-resuming to ${MediaFormats.formatDuration(resumeTarget.toLong())} in 3s"
+                            "2秒后自动续播至 ${MediaFormats.formatDuration(resumeTarget.toLong())}",
+                            "Auto-resuming to ${MediaFormats.formatDuration(resumeTarget.toLong())} in 2s"
                         )
                     )
                 } else {
