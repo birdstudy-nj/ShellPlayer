@@ -1771,6 +1771,7 @@ class MainActivity : Activity() {
                     language = selectedLang.code
                 )
             )
+            AnalyticsClient.setEnabled(this, selectedAnalytics)
             Toast.makeText(this, I18n.t("设置已保存", "Settings saved"), Toast.LENGTH_SHORT).show()
             dialog.dismiss()
             if (selectedLang != initialLang) {
