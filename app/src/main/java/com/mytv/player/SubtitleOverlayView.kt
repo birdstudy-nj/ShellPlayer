@@ -18,18 +18,20 @@ class SubtitleOverlayView(context: Context) : View(context) {
     private var trackIsBilingual: Boolean = false
     private var settings: SubtitleSettings = SubtitleSettings()
 
-    private val normalTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-    private val boldTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    private var cnNormalTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+    private var cnBoldTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    private var enNormalTypeface = cnNormalTypeface
+    private var enBoldTypeface = cnBoldTypeface
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = boldTypeface
+        typeface = cnBoldTypeface
         textAlign = Paint.Align.LEFT
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = boldTypeface
+        typeface = cnBoldTypeface
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
@@ -43,14 +45,29 @@ class SubtitleOverlayView(context: Context) : View(context) {
     private val symbolPath = Path()
     private val tmpRect = RectF()
 
+    init {
+        refreshCustomFonts()
+    }
+
     private data class MeasuredRow(
         val spans: List<SubtitleSpan>,
         val totalWidth: Float,
         val maxFontPx: Float,
         val lineHeight: Float,
         val preserveAss: Boolean,
-        val langStyle: SubtitleLangStyle
+        val langStyle: SubtitleLangStyle,
+        val isEnglishLine: Boolean
     )
+
+    fun refreshCustomFonts() {
+        val cnPair = SubtitleFontManager.resolveTypefaces(context, isEnglish = false)
+        cnNormalTypeface = cnPair.first
+        cnBoldTypeface = cnPair.second
+        val enPair = SubtitleFontManager.resolveTypefaces(context, isEnglish = true)
+        enNormalTypeface = enPair.first
+        enBoldTypeface = enPair.second
+        invalidate()
+    }
 
     fun updateSettings(newSettings: SubtitleSettings) {
         settings = newSettings
@@ -129,12 +146,9 @@ class SubtitleOverlayView(context: Context) : View(context) {
             }
 
             for (line in linesToRender) {
-                val langStyle = if (effectiveBilingual && line.role == SubtitleLineRole.EN) {
-                    settings.enStyle
-                } else {
-                    settings.cnStyle
-                }
-                wrapLine(line, preserveAss, langStyle, maxWidth, result)
+                val isEn = effectiveBilingual && line.role == SubtitleLineRole.EN
+                val langStyle = if (isEn) settings.enStyle else settings.cnStyle
+                wrapLine(line, preserveAss, langStyle, isEn, maxWidth, result)
             }
         }
         return result
@@ -144,6 +158,7 @@ class SubtitleOverlayView(context: Context) : View(context) {
         line: SubtitleLine,
         preserveAss: Boolean,
         langStyle: SubtitleLangStyle,
+        isEnglishLine: Boolean,
         maxWidth: Float,
         out: MutableList<MeasuredRow>
     ) {
@@ -158,14 +173,14 @@ class SubtitleOverlayView(context: Context) : View(context) {
                 if (px > maxPx) maxPx = px
             }
             if (maxPx <= 0f) maxPx = resolveBasePx(preserveAss, langStyle)
-            out.add(MeasuredRow(curSpans, curWidth, maxPx, maxPx * 1.28f, preserveAss, langStyle))
+            out.add(MeasuredRow(curSpans, curWidth, maxPx, maxPx * 1.28f, preserveAss, langStyle, isEnglishLine))
             curSpans = mutableListOf()
             curWidth = 0f
         }
 
         for (span in line.spans) {
             val px = resolveFontPx(preserveAss, langStyle, span)
-            configureMeasurePaint(px, langStyle.weightIndex)
+            configureMeasurePaint(px, langStyle.weightIndex, isEnglishLine)
             val fullW = measureRichText(span.text, px)
             if (curWidth + fullW <= maxWidth) {
                 curSpans.add(span)
@@ -229,7 +244,7 @@ class SubtitleOverlayView(context: Context) : View(context) {
                 val px = resolveFontPx(row.preserveAss, ls, span)
                 val textColor = resolveTextColor(row.preserveAss, ls, span)
                 val borderColor = resolveBorderColor(row.preserveAss, ls, span)
-                val tf = resolveTypeface(ls.weightIndex)
+                val tf = resolveTypeface(ls.weightIndex, row.isEnglishLine)
                 val extraWeightPx = resolveExtraWeightPx(px, ls.weightIndex)
 
                 fillPaint.typeface = tf
@@ -283,8 +298,12 @@ class SubtitleOverlayView(context: Context) : View(context) {
         }
     }
 
-    private fun resolveTypeface(weightIndex: Int): Typeface {
-        return if (weightIndex >= 2) boldTypeface else normalTypeface
+    private fun resolveTypeface(weightIndex: Int, isEnglishLine: Boolean): Typeface {
+        return if (isEnglishLine) {
+            if (weightIndex >= 2) enBoldTypeface else enNormalTypeface
+        } else {
+            if (weightIndex >= 2) cnBoldTypeface else cnNormalTypeface
+        }
     }
 
     private fun resolveExtraWeightPx(px: Float, weightIndex: Int): Float {
@@ -295,8 +314,8 @@ class SubtitleOverlayView(context: Context) : View(context) {
         }
     }
 
-    private fun configureMeasurePaint(px: Float, weightIndex: Int) {
-        fillPaint.typeface = resolveTypeface(weightIndex)
+    private fun configureMeasurePaint(px: Float, weightIndex: Int, isEnglishLine: Boolean) {
+        fillPaint.typeface = resolveTypeface(weightIndex, isEnglishLine)
         fillPaint.textSize = px
         val extra = resolveExtraWeightPx(px, weightIndex)
         if (extra > 0f) {
