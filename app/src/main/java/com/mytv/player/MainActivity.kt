@@ -46,6 +46,7 @@ class MainActivity : Activity() {
 
     private val shortcuts = mutableListOf<ShortcutItem>()
     private var lastSelectedGridPos: Int = -1
+    private var needDefaultFocus: Boolean = true
     private var webServer: WebConfigServer? = null
     private var qrDialog: AlertDialog? = null
 
@@ -60,7 +61,17 @@ class MainActivity : Activity() {
         super.onResume()
         refreshRecent()
         refreshGrid()
-        qrConfigBtn.post { applyDefaultHomeFocus() }
+        needDefaultFocus = true
+        if (hasWindowFocus()) {
+            triggerDefaultHomeFocusIfNeeded()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            triggerDefaultHomeFocusIfNeeded()
+        }
     }
 
     override fun onDestroy() {
@@ -68,21 +79,28 @@ class MainActivity : Activity() {
         webServer?.stop()
     }
 
+    private fun triggerDefaultHomeFocusIfNeeded() {
+        if (!needDefaultFocus) return
+        needDefaultFocus = false
+        qrConfigBtn.post { applyDefaultHomeFocus() }
+    }
+
     /**
      * 首页默认焦点优先级：最近观看第 1 项 > 快捷文件夹第 1 项 > 扫码配置
+     * 使用 requestFocusFromTouch() 兼容触控模式模拟器，同时不影响鼠标/触屏单击。
      */
     private fun applyDefaultHomeFocus() {
         when {
             recentRow.childCount > 0 -> {
-                recentRow.getChildAt(0)?.requestFocus()
+                recentRow.getChildAt(0)?.requestFocusFromTouch()
             }
             shortcuts.isNotEmpty() -> {
                 lastSelectedGridPos = 0
-                gridView.requestFocus()
+                gridView.requestFocusFromTouch()
                 gridView.setSelection(0)
             }
             else -> {
-                qrConfigBtn.requestFocus()
+                qrConfigBtn.requestFocusFromTouch()
             }
         }
     }
@@ -99,6 +117,8 @@ class MainActivity : Activity() {
     private fun setupUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setBackgroundColor(UiKit.BG_ROOT)
             setPadding(
                 UiKit.dp(this@MainActivity, 32),
@@ -111,6 +131,8 @@ class MainActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 18))
         }
 
@@ -145,6 +167,8 @@ class MainActivity : Activity() {
 
         recentSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 28))
             visibility = View.GONE
         }
@@ -159,6 +183,8 @@ class MainActivity : Activity() {
         })
         recentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -194,6 +220,8 @@ class MainActivity : Activity() {
             numColumns = 3
             horizontalSpacing = UiKit.dp(this@MainActivity, 16)
             verticalSpacing = UiKit.dp(this@MainActivity, 16)
+            clipChildren = false
+            clipToPadding = false
             selector = UiKit.roundedBg(this@MainActivity, Color.TRANSPARENT)
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -404,7 +432,7 @@ class MainActivity : Activity() {
                         refreshRecent()
                         qrConfigBtn.post {
                             if (recentRow.childCount > 0) {
-                                recentRow.getChildAt(currentIdx.coerceIn(0, recentRow.childCount - 1))?.requestFocus()
+                                recentRow.getChildAt(currentIdx.coerceIn(0, recentRow.childCount - 1))?.requestFocusFromTouch()
                             } else {
                                 applyDefaultHomeFocus()
                             }
@@ -574,7 +602,7 @@ class MainActivity : Activity() {
                 if (shortcuts.isNotEmpty()) {
                     val targetIdx = oldIdx.coerceIn(0, shortcuts.lastIndex)
                     lastSelectedGridPos = targetIdx
-                    gridView.requestFocus()
+                    gridView.requestFocusFromTouch()
                     gridView.setSelection(targetIdx)
                 } else {
                     applyDefaultHomeFocus()
