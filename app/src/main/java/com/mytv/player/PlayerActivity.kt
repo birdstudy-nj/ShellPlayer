@@ -799,7 +799,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun resumeStateSummary(): String {
         return when (resumeState) {
             ResumeState.NONE -> "R:NORM"
-            ResumeState.WAIT_PLAY_3S -> "R:W3S->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
+            ResumeState.WAIT_PLAY_3S -> "R:W2S->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
             ResumeState.SEEKING -> "R:SEEK->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
             ResumeState.DONE -> "R:DONE"
         }
