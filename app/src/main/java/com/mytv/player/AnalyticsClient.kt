@@ -23,10 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object AnalyticsClient {
 
-    // TODO: 替换为你绑定到 Cloudflare Worker 的自定义域名和密钥
-    private const val ENDPOINT = "https://stats.birdstudy.dpdns.org/api/collect"
+    // 从 BuildConfig 动态注入（由 GitHub Secrets 在编译时传入）
+    private val ENDPOINT = BuildConfig.STATS_ENDPOINT
     private const val APP_ID = "shellplayer"
-    private const val APP_KEY = "shellplayer_Esun@1sh"
+    private val APP_KEY = BuildConfig.STATS_APP_KEY
 
     // 报错统计预留总开关（当前按需求保持关闭，不发送任何报错数据）
     private const val ERROR_REPORTING_ENABLED = false
@@ -205,7 +205,7 @@ object AnalyticsClient {
         eventProps: JSONObject,
         syncDateMarker: String?
     ) {
-        if (ENDPOINT.contains("yourdomain.com") || APP_KEY == "replace-with-your-app-key") return
+        if (ENDPOINT.isBlank() || APP_KEY.isBlank()) return
         val ctx = appContext
         val installId = getOrCreateInstallId(ctx)
         val appVer = BuildConfig.VERSION_NAME
