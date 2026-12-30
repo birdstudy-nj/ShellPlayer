@@ -65,7 +65,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private enum class ResumeState {
         NONE,
-        WAIT_PLAY_3S,
+        WAIT_PLAY_2S,
         SEEKING,
         DONE
     }
@@ -324,7 +324,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         seekBar.secondaryProgress = bufMs.coerceIn(pos, dur)
                     }
 
-                    val canSaveProgress = resumeState != ResumeState.WAIT_PLAY_3S &&
+                    val canSaveProgress = resumeState != ResumeState.WAIT_PLAY_2S &&
                         resumeState != ResumeState.SEEKING
                     if (playing && canSaveProgress && now - lastProgressSaveMs >= 10_000) {
                         saveCurrentProgress(pos.toLong(), dur.toLong())
@@ -333,7 +333,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
 
                 if (PlaybackDebugRecorder.isRecording()) {
-                    val canSmooth = resumeState != ResumeState.WAIT_PLAY_3S &&
+                    val canSmooth = resumeState != ResumeState.WAIT_PLAY_2S &&
                         resumeState != ResumeState.SEEKING &&
                         !isSeekPreviewing &&
                         !isTouchDraggingSeekBar
@@ -470,6 +470,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun setupUi() {
         rootLayout = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             setBackgroundColor(Color.BLACK)
         }
 
@@ -626,6 +628,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(
                 UiKit.dp(this@PlayerActivity, 8),
                 UiKit.dp(this@PlayerActivity, 4),
@@ -709,6 +713,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         capsuleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(0, UiKit.dp(this@PlayerActivity, 10), 0, 0)
         }
 
@@ -799,7 +805,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun resumeStateSummary(): String {
         return when (resumeState) {
             ResumeState.NONE -> "R:NORM"
-            ResumeState.WAIT_PLAY_3S -> "R:W2S->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
+            ResumeState.WAIT_PLAY_2S -> "R:W2S->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
             ResumeState.SEEKING -> "R:SEEK->${MediaFormats.formatDuration(pendingResumeTargetMs.toLong())}"
             ResumeState.DONE -> "R:DONE"
         }
@@ -864,7 +870,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun handleDelayedResumeTick(mp: MediaPlayer, pos: Int, playing: Boolean) {
         when (resumeState) {
-            ResumeState.WAIT_PLAY_3S -> {
+            ResumeState.WAIT_PLAY_2S -> {
                 if (!playing || pos <= 0) return
                 if (resumeWarmupBasePosMs < 0) {
                     resumeWarmupBasePosMs = pos
@@ -956,7 +962,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         now: Long
     ) {
         if (!playing || isSeekPreviewing || isTouchDraggingSeekBar || dur <= 5_000) return
-        if (resumeState == ResumeState.WAIT_PLAY_3S) return
+        if (resumeState == ResumeState.WAIT_PLAY_2S) return
         if (autoRecoverAttempts >= STALL_AUTORECOVER_MAX_RETRIES) return
 
         val profile = resolveStallRecoverProfile(dur)
@@ -1006,7 +1012,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun cancelPendingAutoResume() {
-        if (resumeState == ResumeState.WAIT_PLAY_3S || resumeState == ResumeState.SEEKING) {
+        if (resumeState == ResumeState.WAIT_PLAY_2S || resumeState == ResumeState.SEEKING) {
             resumeState = ResumeState.DONE
             pendingResumeTargetMs = 0
             pendingResumeDelayNote = ""
@@ -1195,8 +1201,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val now = System.currentTimeMillis()
         if (now - playbackHideCommitMs < 350L) return
 
-        // 自动续播预热 3 秒期间与尚未落到目标点之前，保持顶栏显示
-        if (resumeState == ResumeState.WAIT_PLAY_3S) {
+        // 自动续播预热 2 秒期间与尚未落到目标点之前，保持顶栏显示
+        if (resumeState == ResumeState.WAIT_PLAY_2S) {
             playbackHideLastPos = -1
             return
         }
@@ -1476,7 +1482,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         }
                         if ((topBarSource == TopBarSource.SEEK_RESUME || topBarSource == TopBarSource.PLAY_AUTO || hudFollowSeekResume) &&
                             !isSeekPreviewing &&
-                            resumeState != ResumeState.WAIT_PLAY_3S
+                            resumeState != ResumeState.WAIT_PLAY_2S
                         ) {
                             awaitingPlaybackHide = true
                             playbackHideCommitMs = now
@@ -1556,7 +1562,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 showFullHud(BottomFocus.NONE, AUTO_HIDE_MS)
 
                 if (resumeTarget > 0) {
-                    resumeState = ResumeState.WAIT_PLAY_3S
+                    resumeState = ResumeState.WAIT_PLAY_2S
                     pendingResumeTargetMs = resumeTarget
                     resumeWarmupBasePosMs = -1
                     armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.SEEK_RESUME)
@@ -2055,7 +2061,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 hudFollowSeekResume = false
                 handler.removeCallbacks(hideHudRunnable)
             }
-            // 方案 B：快进/快退同步显示顶部状态条
+            // 快进/快退同步显示顶部状态条
             if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
                 awaitingPlaybackHide = false
                 showTopBar(TopBarSource.SEEK_RESUME, autoHideMs = 0L)
@@ -2185,7 +2191,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             PlaybackDebugRecorder.log("PAUSE")
             saveCurrentProgressIfPrepared()
 
-            // 暂停：顶栏 + 已暂停提示 + 完整底栏同步显示，2 秒后一起隐藏（方案 1）
+            // 暂停：顶栏 + 已暂停提示 + 完整底栏同步显示，2 秒后一起隐藏
             showFullHud(BottomFocus.NONE, AUTO_HIDE_MS)
             if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
                 showTopBar(TopBarSource.PAUSE_AUTO, AUTO_HIDE_MS)
@@ -2290,7 +2296,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun saveCurrentProgressIfPrepared() {
-        if (resumeState == ResumeState.WAIT_PLAY_3S || resumeState == ResumeState.SEEKING) return
+        if (resumeState == ResumeState.WAIT_PLAY_2S || resumeState == ResumeState.SEEKING) return
         val mp = mediaPlayer ?: return
         if (!isPrepared) return
         try {
