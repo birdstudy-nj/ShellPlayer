@@ -53,7 +53,13 @@ class PlayerSubtitleController(
 
     init {
         overlay.updateSettings(settings)
+        overlay.refreshCustomFonts()
         resetForNewMedia()
+    }
+
+    fun refreshFonts() {
+        overlay.refreshCustomFonts()
+        host.onRenderSubtitlesRequested()
     }
 
     fun resetForNewMedia() {
