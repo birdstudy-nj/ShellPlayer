@@ -183,6 +183,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var lastBubbleTargetMs = 0
     private var lastBubbleDurMs = 1
 
+    // 字幕同步模式下连按 ±10s 累加锚点
+    private var syncJumpLastTargetMs = -1
+    private var syncJumpLastAtMs = 0L
+
     private var autoNextRemainingSec = 0
     private var autoNextActive = false
 
@@ -349,6 +353,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
 
                 checkPlaybackResumeAutoHide(mp, pos)
+                if (::panels.isInitialized && panels.isSyncOpen) {
+                    panels.updateSyncPlayState(playing || seekAutoPlayPending)
+                }
             }
             updateTelemetryText()
             if (::panels.isInitialized && panels.isDebugOpen) {
@@ -448,6 +455,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 override fun playlist(): List<PlaylistItem> = playlist
                 override fun currentPlaylistIndex(): Int = playlistIndex
                 override fun mediaSummary(): String = buildCurrentMediaSummary()
+                override fun isPlayingNow(): Boolean {
+                    val mp = mediaPlayer ?: return false
+                    return isPrepared && (try { mp.isPlaying } catch (_: Exception) { false })
+                }
 
                 override fun onBeforePanelOpen() {
                     hideHudInternal()
@@ -460,6 +471,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 override fun onAspectRatioSelected(mode: AspectMode, closeAfter: Boolean) =
                     applyAspectMode(mode, showBanner = closeAfter)
                 override fun onEpisodeSelected(index: Int) = switchToEpisode(index)
+                override fun onSyncTogglePlayPause(): Boolean = togglePlayPauseForSubtitleSync()
+                override fun onSyncQuickJump(deltaMs: Long) = quickJumpForSubtitleSync(deltaMs)
                 override fun onSaveProgress() = saveCurrentProgressIfPrepared()
                 override fun onRenderSubtitles() = renderSubtitlesNow()
                 override fun showAlert(message: String, durationMs: Long) = showAlertBanner(message)
@@ -750,6 +763,94 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val styleOpen = ::panels.isInitialized && panels.isStyleOpen
         val focusingAss = ::panels.isInitialized && panels.isFocusingAssScale()
         subtitles.renderNow(allowPreview = styleOpen, focusingAssScale = focusingAss)
+    }
+
+    // ==================== 字幕同步专属五轴播放控制（绝不弹底栏） ====================
+
+    private fun togglePlayPauseForSubtitleSync(): Boolean {
+        val mp = mediaPlayer ?: return false
+        if (!isPrepared) return false
+        val now = System.currentTimeMillis()
+        if (hudLayout.visibility == View.VISIBLE) hideHudInternal()
+
+        val currentlyPlaying = try { mp.isPlaying } catch (_: Exception) { false }
+        return if (currentlyPlaying) {
+            mp.pause()
+            userPaused = true
+            seekAutoPlayPending = false
+            awaitingPlaybackHide = false
+            PlaybackDebugRecorder.log("SYNC_PAUSE")
+            saveCurrentProgressIfPrepared()
+
+            if (topBarSource != TopBarSource.UP_KEY && topBarSource != TopBarSource.MENU_FOLLOW) {
+                showTopBar(TopBarSource.PAUSE_AUTO, AUTO_HIDE_MS)
+            }
+            showAlertBanner(I18n.t("已暂停", "Paused"))
+            renderSubtitlesNow()
+            false
+        } else {
+            mp.start()
+            userPaused = false
+            seekAutoPlayPending = false
+            PlaybackDebugRecorder.log("SYNC_RESUME")
+            lastPosChangeTimeMs = now
+            stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+
+            armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.PLAY_AUTO)
+            showAlertBanner(I18n.t("继续播放", "Resumed"))
+            true
+        }
+    }
+
+    private fun quickJumpForSubtitleSync(deltaMs: Long) {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        val dur = try { mp.duration.coerceAtLeast(0) } catch (_: Exception) { 0 }
+        if (dur <= 0) return
+
+        cancelPendingAutoResume()
+        if (hudLayout.visibility == View.VISIBLE) hideHudInternal()
+
+        val now = System.currentTimeMillis()
+        val curPos = try { mp.currentPosition.coerceIn(0, dur) } catch (_: Exception) { 0 }
+        val basePos = if (syncJumpLastTargetMs >= 0 && now - syncJumpLastAtMs <= 1_200L) {
+            syncJumpLastTargetMs
+        } else {
+            curPos
+        }
+        val target = (basePos + deltaMs.toInt()).coerceIn(0, dur)
+        syncJumpLastTargetMs = target
+        syncJumpLastAtMs = now
+
+        // 暂停态下按左右 ±10s 也统一恢复播放
+        userPaused = false
+        autoRecoverAttempts = 0
+        lastPosChangeTimeMs = now
+        stallStartDeliveredBytes = AdaptiveCacheProxy.totalDeliveredBytes()
+
+        val targetStr = MediaFormats.formatDuration(target.toLong())
+        val dirTag = if (deltaMs < 0L) I18n.t("字幕同步后退10秒", "SyncBack10s") else I18n.t("字幕同步前进10秒", "SyncFwd10s")
+        PlaybackDebugRecorder.startAutoSession("$dirTag->$targetStr", buildCurrentMediaSummary())
+        PlaybackDebugRecorder.log(
+            "SYNC_JUMP",
+            "from=${MediaFormats.formatDuration(curPos.toLong())} to=$targetStr"
+        )
+
+        seekToPos(target)
+        val playingNow = try { mp.isPlaying } catch (_: Exception) { false }
+        if (!playingNow && !isActivityPaused) {
+            try { mp.start() } catch (_: Exception) {}
+        }
+
+        hudFollowSeekResume = false
+        armPlaybackResumeAutoHide(now, withTopBar = true, topSource = TopBarSource.SEEK_RESUME)
+        val bannerMsg = if (deltaMs < 0L) {
+            I18n.t("后退 10 秒 · $targetStr", "Back 10s · $targetStr")
+        } else {
+            I18n.t("前进 10 秒 · $targetStr", "Forward 10s · $targetStr")
+        }
+        showAlertBanner(bannerMsg)
+        renderSubtitlesNow()
     }
 
     // ==================== 跟随进度条的时间气泡 ====================
@@ -2351,6 +2452,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         isPrepared = false
         isSeekPreviewing = false
         seekOpenedCompactHud = false
+        syncJumpLastTargetMs = -1
+        syncJumpLastAtMs = 0L
         autoNextActive = false
         playlistEnded = false
         topBarSource = TopBarSource.NONE
