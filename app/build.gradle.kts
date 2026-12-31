@@ -4,7 +4,7 @@ plugins {
 }
 
 // ===== 统一版本号：发新版只需改这一行 =====
-val appVersionName = "1.0.6"
+val appVersionName = "1.0.7"
 
 // 内部 versionCode 由云端编译次数自动递增，保证每次都能直接覆盖安装
 val buildNum = (project.findProperty("buildVersionCode") as? String)?.toIntOrNull() ?: 1
