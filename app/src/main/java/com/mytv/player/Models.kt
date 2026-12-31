@@ -75,9 +75,9 @@ enum class BilingualDisplayMode(private val zhLabel: String, private val enLabel
 }
 
 enum class AssOverrideMode(private val zhLabel: String, private val enLabel: String) {
-    PRESERVE_ALL("保留全部", "Preserve All"),
-    OVERRIDE_BOTTOM("仅覆盖底部", "Bottom Only"),
-    OVERRIDE_ALL("全部覆盖", "Override All");
+    PRESERVE_ALL("保留原样式", "Original"),
+    OVERRIDE_BOTTOM("底部SRT样式", "Bottom SRT"),
+    OVERRIDE_ALL("全部SRT样式", "All SRT");
 
     val label: String
         get() = I18n.t(zhLabel, enLabel)
@@ -91,13 +91,24 @@ enum class AssOverrideMode(private val zhLabel: String, private val enLabel: Str
 }
 
 data class SubtitleLangStyle(
-    val scalePercent: Int = 100,      // 60 ~ 200，步进 10%
-    val weightIndex: Int = 2,         // 0=常规, 1=微粗, 2=加粗, 3=特粗
-    val colorIndex: Int = 0,          // 0=纯白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
-    val brightnessIndex: Int = 0,     // 0=100%, 1=85%, 2=70%, 3=55%, 4=40%
-    val strokeMode: Int = 1,          // 0=无边框, 1=细边框, 2=粗边框
-    val borderAlphaIndex: Int = 2     // 0=浅, 1=中, 2=深
+    val scalePercent: Int = 100,      // FOLLOW_PRIMARY(-1) 或 60 ~ 200，步进 10%
+    val weightIndex: Int = 2,         // FOLLOW_PRIMARY(-1) 或 0=常规, 1=微粗, 2=加粗, 3=特粗
+    val colorIndex: Int = 0,          // FOLLOW_PRIMARY(-1) 或 0=纯白, 1=暖黄, 2=冰青, 3=浅绿, 4=银灰
+    val brightnessIndex: Int = 0,     // FOLLOW_PRIMARY(-1) 或 0=100%, 1=85%, 2=70%, 3=55%, 4=40%
+    val strokeMode: Int = 1,          // FOLLOW_PRIMARY(-1) 或 0=无边框, 1=细边框, 2=粗边框
+    val borderAlphaIndex: Int = 2     // FOLLOW_PRIMARY(-1) 或 0=浅, 1=中, 2=深
 ) {
+    fun resolveWithPrimary(primary: SubtitleLangStyle): SubtitleLangStyle {
+        return SubtitleLangStyle(
+            scalePercent = if (scalePercent == FOLLOW_PRIMARY) primary.scalePercent else scalePercent.coerceIn(60, 200),
+            weightIndex = if (weightIndex == FOLLOW_PRIMARY) primary.weightIndex else weightIndex.coerceIn(0, WEIGHT_LABELS_ZH.lastIndex),
+            colorIndex = if (colorIndex == FOLLOW_PRIMARY) primary.colorIndex else colorIndex.coerceIn(0, COLOR_VALUES.lastIndex),
+            brightnessIndex = if (brightnessIndex == FOLLOW_PRIMARY) primary.brightnessIndex else brightnessIndex.coerceIn(0, BRIGHTNESS_FACTORS.lastIndex),
+            strokeMode = if (strokeMode == FOLLOW_PRIMARY) primary.strokeMode else strokeMode.coerceIn(0, STROKE_LABELS_ZH.lastIndex),
+            borderAlphaIndex = if (borderAlphaIndex == FOLLOW_PRIMARY) primary.borderAlphaIndex else borderAlphaIndex.coerceIn(0, BORDER_ALPHA_VALUES.lastIndex)
+        )
+    }
+
     fun effectiveTextColor(): Int {
         val base = COLOR_VALUES[colorIndex.coerceIn(0, COLOR_VALUES.lastIndex)]
         val factor = BRIGHTNESS_FACTORS[brightnessIndex.coerceIn(0, BRIGHTNESS_FACTORS.lastIndex)]
@@ -113,32 +124,55 @@ data class SubtitleLangStyle(
         return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
     }
 
+    fun scaleLabel(): String {
+        if (scalePercent == FOLLOW_PRIMARY) return followPrimaryLabel()
+        return "${scalePercent.coerceIn(60, 200)}%"
+    }
+
     fun colorLabel(): String {
+        if (colorIndex == FOLLOW_PRIMARY) return followPrimaryLabel()
         val idx = colorIndex.coerceIn(0, COLOR_LABELS_ZH.lastIndex)
         return I18n.t(COLOR_LABELS_ZH[idx], COLOR_LABELS_EN[idx])
     }
 
     fun brightnessLabel(): String {
+        if (brightnessIndex == FOLLOW_PRIMARY) return followPrimaryLabel()
         val idx = brightnessIndex.coerceIn(0, BRIGHTNESS_LABELS.lastIndex)
         return BRIGHTNESS_LABELS[idx]
     }
 
     fun weightLabel(): String {
+        if (weightIndex == FOLLOW_PRIMARY) return followPrimaryLabel()
         val idx = weightIndex.coerceIn(0, WEIGHT_LABELS_ZH.lastIndex)
         return I18n.t(WEIGHT_LABELS_ZH[idx], WEIGHT_LABELS_EN[idx])
     }
 
     fun strokeLabel(): String {
+        if (strokeMode == FOLLOW_PRIMARY) return followPrimaryLabel()
         val idx = strokeMode.coerceIn(0, STROKE_LABELS_ZH.lastIndex)
         return I18n.t(STROKE_LABELS_ZH[idx], STROKE_LABELS_EN[idx])
     }
 
     fun borderAlphaLabel(): String {
+        if (borderAlphaIndex == FOLLOW_PRIMARY) return followPrimaryLabel()
         val idx = borderAlphaIndex.coerceIn(0, BORDER_ALPHA_LABELS_ZH.lastIndex)
         return I18n.t(BORDER_ALPHA_LABELS_ZH[idx], BORDER_ALPHA_LABELS_EN[idx])
     }
 
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("scale", scalePercent)
+        put("weight", weightIndex)
+        put("color", colorIndex)
+        put("bright", brightnessIndex)
+        put("stroke", strokeMode)
+        put("bAlpha", borderAlphaIndex)
+    }
+
     companion object {
+        const val FOLLOW_PRIMARY = -1
+
+        fun followPrimaryLabel(): String = I18n.t("跟随主字幕", "Follow Primary")
+
         val COLOR_VALUES = intArrayOf(
             0xFFFFFFFF.toInt(), // 纯白
             0xFFFFE082.toInt(), // 暖黄
@@ -190,6 +224,26 @@ data class SubtitleLangStyle(
             borderAlphaIndex = 2
         )
 
+        fun clampField(raw: Int, minVal: Int, maxVal: Int, allowFollow: Boolean): Int {
+            return if (allowFollow && raw == FOLLOW_PRIMARY) FOLLOW_PRIMARY else raw.coerceIn(minVal, maxVal)
+        }
+
+        fun fromJson(
+            obj: JSONObject?,
+            fallback: SubtitleLangStyle,
+            allowFollow: Boolean
+        ): SubtitleLangStyle {
+            if (obj == null) return fallback
+            return SubtitleLangStyle(
+                scalePercent = clampField(obj.optInt("scale", fallback.scalePercent), 60, 200, allowFollow),
+                weightIndex = clampField(obj.optInt("weight", fallback.weightIndex), 0, WEIGHT_LABELS_ZH.lastIndex, allowFollow),
+                colorIndex = clampField(obj.optInt("color", fallback.colorIndex), 0, COLOR_VALUES.lastIndex, allowFollow),
+                brightnessIndex = clampField(obj.optInt("bright", fallback.brightnessIndex), 0, BRIGHTNESS_FACTORS.lastIndex, allowFollow),
+                strokeMode = clampField(obj.optInt("stroke", fallback.strokeMode), 0, STROKE_LABELS_ZH.lastIndex, allowFollow),
+                borderAlphaIndex = clampField(obj.optInt("bAlpha", fallback.borderAlphaIndex), 0, BORDER_ALPHA_VALUES.lastIndex, allowFollow)
+            )
+        }
+
         /**
          * 为 ASS 自带彩色文字自动生成柔和的同色系极深边框
          */
@@ -200,7 +254,6 @@ data class SubtitleLangStyle(
             if (hsv[1] < 0.12f) {
                 return Color.argb(alpha, 0, 0, 0)
             }
-            // 黄色区间略微偏暖，避免压暗后发绿显脏
             if (hsv[0] in 42f..68f) {
                 hsv[0] = (hsv[0] - 12f).coerceAtLeast(28f)
             }
@@ -213,11 +266,15 @@ data class SubtitleLangStyle(
 }
 
 data class SubtitleSettings(
-    val bilingualMode: BilingualDisplayMode = BilingualDisplayMode.BOTH,
-    val bottomMarginPercent: Int = 8, // 2 ~ 45
-    val bgMode: Int = 0,              // 0=无背景, 1=半透明, 2=深黑框
+    // ASS 独立配置
+    val assBottomMarginPercent: Int = 8, // 2 ~ 45
+    val assScalePercent: Int = 100,      // 60 ~ 200
     val assOverrideMode: AssOverrideMode = AssOverrideMode.PRESERVE_ALL,
-    val assScalePercent: Int = 100,   // 60 ~ 200（ASS 保留样式独立缩放）
+    val assBilingualMode: BilingualDisplayMode = BilingualDisplayMode.BOTH,
+    // SRT 独立配置
+    val srtBottomMarginPercent: Int = 8, // 2 ~ 45
+    val srtBilingualMode: BilingualDisplayMode = BilingualDisplayMode.BOTH,
+    val bgMode: Int = 0,                 // 0=无背景, 1=半透明, 2=深黑框
     val cnStyle: SubtitleLangStyle = SubtitleLangStyle.DEFAULT_CN,
     val enStyle: SubtitleLangStyle = SubtitleLangStyle.DEFAULT_EN
 ) {
@@ -226,11 +283,56 @@ data class SubtitleSettings(
         return I18n.t(BG_LABELS_ZH[idx], BG_LABELS_EN[idx])
     }
 
+    fun resetAssDefaults(): SubtitleSettings = copy(
+        assBottomMarginPercent = 8,
+        assScalePercent = 100,
+        assOverrideMode = AssOverrideMode.PRESERVE_ALL,
+        assBilingualMode = BilingualDisplayMode.BOTH
+    )
+
+    fun resetSrtPrimaryDefaults(): SubtitleSettings = copy(
+        srtBottomMarginPercent = 8,
+        srtBilingualMode = BilingualDisplayMode.BOTH,
+        bgMode = 0,
+        cnStyle = SubtitleLangStyle.DEFAULT_CN
+    )
+
+    fun resetSrtSecondaryDefaults(): SubtitleSettings = copy(
+        enStyle = SubtitleLangStyle.DEFAULT_EN
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("assMargin", assBottomMarginPercent)
+        put("assScale", assScalePercent)
+        put("assMode", assOverrideMode.ordinal)
+        put("assBi", assBilingualMode.ordinal)
+        put("srtMargin", srtBottomMarginPercent)
+        put("srtBi", srtBilingualMode.ordinal)
+        put("bgMode", bgMode)
+        put("cn", cnStyle.toJson())
+        put("en", enStyle.toJson())
+    }
+
     companion object {
         val BG_LABELS_ZH = arrayOf("无背景", "半透明", "深黑框")
         val BG_LABELS_EN = arrayOf("None", "Translucent", "Dark Box")
 
         fun defaults(): SubtitleSettings = SubtitleSettings()
+
+        fun fromJson(obj: JSONObject?, fallback: SubtitleSettings = defaults()): SubtitleSettings {
+            if (obj == null) return fallback
+            return SubtitleSettings(
+                assBottomMarginPercent = obj.optInt("assMargin", fallback.assBottomMarginPercent).coerceIn(2, 45),
+                assScalePercent = obj.optInt("assScale", fallback.assScalePercent).coerceIn(60, 200),
+                assOverrideMode = AssOverrideMode.fromOrdinal(obj.optInt("assMode", fallback.assOverrideMode.ordinal)),
+                assBilingualMode = BilingualDisplayMode.fromOrdinal(obj.optInt("assBi", fallback.assBilingualMode.ordinal)),
+                srtBottomMarginPercent = obj.optInt("srtMargin", fallback.srtBottomMarginPercent).coerceIn(2, 45),
+                srtBilingualMode = BilingualDisplayMode.fromOrdinal(obj.optInt("srtBi", fallback.srtBilingualMode.ordinal)),
+                bgMode = obj.optInt("bgMode", fallback.bgMode).coerceIn(0, BG_LABELS_ZH.lastIndex),
+                cnStyle = SubtitleLangStyle.fromJson(obj.optJSONObject("cn"), fallback.cnStyle, allowFollow = false),
+                enStyle = SubtitleLangStyle.fromJson(obj.optJSONObject("en"), fallback.enStyle, allowFollow = true)
+            )
+        }
     }
 }
 
@@ -513,10 +615,14 @@ object AppStore {
     private const val KEY_SUB_BG = "sub_bg"
     private const val KEY_SUB_ASS = "sub_preserve_ass"
     private const val KEY_SUB_ASS_SCALE = "sub_ass_scale"
-
-    // 新版双语分组字幕键
     private const val KEY_SUB_BILINGUAL_MODE = "sub_bilingual_mode"
+
+    // 新版 ASS / SRT 独立配置键
+    private const val KEY_SUB_ASS_MARGIN = "sub_ass_margin"
+    private const val KEY_SUB_ASS_BILINGUAL = "sub_ass_bilingual_mode"
     private const val KEY_SUB_ASS_MODE = "sub_ass_override_mode"
+    private const val KEY_SUB_SRT_MARGIN = "sub_srt_margin"
+    private const val KEY_SUB_SRT_BILINGUAL = "sub_srt_bilingual_mode"
     private const val KEY_SUB_CN_SCALE = "sub_cn_scale"
     private const val KEY_SUB_CN_WEIGHT = "sub_cn_weight"
     private const val KEY_SUB_CN_COLOR = "sub_cn_color"
@@ -529,6 +635,9 @@ object AppStore {
     private const val KEY_SUB_EN_BRIGHT = "sub_en_bright"
     private const val KEY_SUB_EN_STROKE = "sub_en_stroke"
     private const val KEY_SUB_EN_BORDER_ALPHA = "sub_en_border_alpha"
+
+    // 按影片独立保存的字幕设置（LRU 上限 60 部）
+    private const val KEY_MOVIE_SUB_SETTINGS = "movie_sub_settings_json"
 
     private const val MAX_RECORDS = 60
 
@@ -685,6 +794,14 @@ object AppStore {
             if (legacyPreserve) AssOverrideMode.PRESERVE_ALL else AssOverrideMode.OVERRIDE_ALL
         }
 
+        val legacyMargin = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45)
+        val assMargin = p.getInt(KEY_SUB_ASS_MARGIN, legacyMargin).coerceIn(2, 45)
+        val srtMargin = p.getInt(KEY_SUB_SRT_MARGIN, legacyMargin).coerceIn(2, 45)
+
+        val legacyBi = p.getInt(KEY_SUB_BILINGUAL_MODE, BilingualDisplayMode.BOTH.ordinal)
+        val assBi = BilingualDisplayMode.fromOrdinal(p.getInt(KEY_SUB_ASS_BILINGUAL, legacyBi))
+        val srtBi = BilingualDisplayMode.fromOrdinal(p.getInt(KEY_SUB_SRT_BILINGUAL, legacyBi))
+
         val cnStyle = SubtitleLangStyle(
             scalePercent = p.getInt(KEY_SUB_CN_SCALE, p.getInt(KEY_SUB_SCALE, defCn.scalePercent)).coerceIn(60, 200),
             weightIndex = p.getInt(KEY_SUB_CN_WEIGHT, defCn.weightIndex).coerceIn(0, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex),
@@ -695,20 +812,22 @@ object AppStore {
         )
 
         val enStyle = SubtitleLangStyle(
-            scalePercent = p.getInt(KEY_SUB_EN_SCALE, defEn.scalePercent).coerceIn(60, 200),
-            weightIndex = p.getInt(KEY_SUB_EN_WEIGHT, defEn.weightIndex).coerceIn(0, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex),
-            colorIndex = p.getInt(KEY_SUB_EN_COLOR, defEn.colorIndex).coerceIn(0, SubtitleLangStyle.COLOR_VALUES.lastIndex),
-            brightnessIndex = p.getInt(KEY_SUB_EN_BRIGHT, defEn.brightnessIndex).coerceIn(0, SubtitleLangStyle.BRIGHTNESS_FACTORS.lastIndex),
-            strokeMode = p.getInt(KEY_SUB_EN_STROKE, defEn.strokeMode).coerceIn(0, SubtitleLangStyle.STROKE_LABELS_ZH.lastIndex),
-            borderAlphaIndex = p.getInt(KEY_SUB_EN_BORDER_ALPHA, defEn.borderAlphaIndex).coerceIn(0, SubtitleLangStyle.BORDER_ALPHA_VALUES.lastIndex)
+            scalePercent = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_SCALE, defEn.scalePercent), 60, 200, allowFollow = true),
+            weightIndex = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_WEIGHT, defEn.weightIndex), 0, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex, allowFollow = true),
+            colorIndex = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_COLOR, defEn.colorIndex), 0, SubtitleLangStyle.COLOR_VALUES.lastIndex, allowFollow = true),
+            brightnessIndex = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_BRIGHT, defEn.brightnessIndex), 0, SubtitleLangStyle.BRIGHTNESS_FACTORS.lastIndex, allowFollow = true),
+            strokeMode = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_STROKE, defEn.strokeMode), 0, SubtitleLangStyle.STROKE_LABELS_ZH.lastIndex, allowFollow = true),
+            borderAlphaIndex = SubtitleLangStyle.clampField(p.getInt(KEY_SUB_EN_BORDER_ALPHA, defEn.borderAlphaIndex), 0, SubtitleLangStyle.BORDER_ALPHA_VALUES.lastIndex, allowFollow = true)
         )
 
         return SubtitleSettings(
-            bilingualMode = BilingualDisplayMode.fromOrdinal(p.getInt(KEY_SUB_BILINGUAL_MODE, BilingualDisplayMode.BOTH.ordinal)),
-            bottomMarginPercent = p.getInt(KEY_SUB_MARGIN, 8).coerceIn(2, 45),
-            bgMode = p.getInt(KEY_SUB_BG, 0).coerceIn(0, SubtitleSettings.BG_LABELS_ZH.lastIndex),
-            assOverrideMode = assMode,
+            assBottomMarginPercent = assMargin,
             assScalePercent = p.getInt(KEY_SUB_ASS_SCALE, 100).coerceIn(60, 200),
+            assOverrideMode = assMode,
+            assBilingualMode = assBi,
+            srtBottomMarginPercent = srtMargin,
+            srtBilingualMode = srtBi,
+            bgMode = p.getInt(KEY_SUB_BG, 0).coerceIn(0, SubtitleSettings.BG_LABELS_ZH.lastIndex),
             cnStyle = cnStyle,
             enStyle = enStyle
         )
@@ -717,11 +836,13 @@ object AppStore {
     fun saveSubtitleSettings(context: Context, s: SubtitleSettings) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putInt(KEY_SUB_BILINGUAL_MODE, s.bilingualMode.ordinal)
-            .putInt(KEY_SUB_MARGIN, s.bottomMarginPercent)
-            .putInt(KEY_SUB_BG, s.bgMode)
-            .putInt(KEY_SUB_ASS_MODE, s.assOverrideMode.ordinal)
+            .putInt(KEY_SUB_ASS_MARGIN, s.assBottomMarginPercent)
             .putInt(KEY_SUB_ASS_SCALE, s.assScalePercent)
+            .putInt(KEY_SUB_ASS_MODE, s.assOverrideMode.ordinal)
+            .putInt(KEY_SUB_ASS_BILINGUAL, s.assBilingualMode.ordinal)
+            .putInt(KEY_SUB_SRT_MARGIN, s.srtBottomMarginPercent)
+            .putInt(KEY_SUB_SRT_BILINGUAL, s.srtBilingualMode.ordinal)
+            .putInt(KEY_SUB_BG, s.bgMode)
             .putInt(KEY_SUB_CN_SCALE, s.cnStyle.scalePercent)
             .putInt(KEY_SUB_CN_WEIGHT, s.cnStyle.weightIndex)
             .putInt(KEY_SUB_CN_COLOR, s.cnStyle.colorIndex)
@@ -735,6 +856,70 @@ object AppStore {
             .putInt(KEY_SUB_EN_STROKE, s.enStyle.strokeMode)
             .putInt(KEY_SUB_EN_BORDER_ALPHA, s.enStyle.borderAlphaIndex)
             .apply()
+    }
+
+    fun getSubtitleSettingsForVideo(context: Context, videoKey: String): SubtitleSettings {
+        val global = getSubtitleSettings(context)
+        if (videoKey.isBlank()) return global
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_MOVIE_SUB_SETTINGS, "[]") ?: "[]"
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("k") == videoKey) {
+                    return SubtitleSettings.fromJson(item.optJSONObject("s"), global)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return global
+    }
+
+    fun saveSubtitleSettingsForVideo(
+        context: Context,
+        videoKey: String,
+        s: SubtitleSettings,
+        updateGlobal: Boolean = true
+    ) {
+        if (updateGlobal) {
+            saveSubtitleSettings(context, s)
+        }
+        if (videoKey.isBlank()) return
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_MOVIE_SUB_SETTINGS, "[]") ?: "[]"
+        val out = JSONArray()
+        out.put(JSONObject().apply {
+            put("k", videoKey)
+            put("s", s.toJson())
+        })
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                if (out.length() >= MAX_RECORDS) break
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("k") != videoKey) {
+                    out.put(item)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        prefs.edit().putString(KEY_MOVIE_SUB_SETTINGS, out.toString()).apply()
+    }
+
+    fun snapshotSubtitleSettingsIfAbsent(context: Context, videoKey: String, s: SubtitleSettings) {
+        if (videoKey.isBlank()) return
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_MOVIE_SUB_SETTINGS, "[]") ?: "[]"
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("k") == videoKey) return
+            }
+        } catch (_: Exception) {
+        }
+        saveSubtitleSettingsForVideo(context, videoKey, s, updateGlobal = false)
     }
 }
 
