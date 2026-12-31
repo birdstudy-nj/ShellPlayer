@@ -10,7 +10,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.SurfaceHolder
@@ -20,6 +23,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -112,10 +116,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var currentTimeText: TextView
     private lateinit var totalTimeText: TextView
     private lateinit var seekBar: SeekBar
+    private lateinit var capsuleScroll: HorizontalScrollView
     private lateinit var capsuleRow: LinearLayout
     private lateinit var subTrackBtn: Button
     private lateinit var subSyncBtn: Button
-    private lateinit var subStyleBtn: Button
+    private lateinit var assStyleBtn: Button
+    private lateinit var srtStyleBtn: Button
     private lateinit var audioBtn: Button
     private lateinit var ratioBtn: Button
     private lateinit var debugBtn: Button
@@ -434,6 +440,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     subSyncBtn.text = text
                 }
                 override fun onSubtitleStyleContextChanged() {
+                    updateStyleButtonBadges()
                     if (::panels.isInitialized) panels.refreshStyleContext()
                 }
                 override fun onSubtitleTrackListChanged() {
@@ -443,6 +450,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 override fun onTelemetryDirty() = updateTelemetryText()
             }
         )
+        updateStyleButtonBadges()
         panels = PlayerPanelController(
             context = this,
             rootLayout = rootLayout,
@@ -723,17 +731,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         seekRow.addView(totalTimeText)
         hudLayout.addView(seekRow)
 
+        capsuleScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         capsuleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(0, UiKit.dp(this@PlayerActivity, 10), 0, 0)
+            setPadding(0, UiKit.dp(this@PlayerActivity, 10), UiKit.dp(this@PlayerActivity, 8), UiKit.dp(this@PlayerActivity, 2))
         }
 
         subTrackBtn = createCapsuleButton(I18n.t("字幕选择", "Subtitles")) { panels.open(PlayerPanelController.Mode.SUB_TRACK) }
         subSyncBtn = createCapsuleButton(I18n.t("字幕同步", "Sub Sync")) { panels.open(PlayerPanelController.Mode.SUB_SYNC) }
-        subStyleBtn = createCapsuleButton(I18n.t("字幕样式", "Sub Style")) { panels.open(PlayerPanelController.Mode.SUB_STYLE) }
+        assStyleBtn = createCapsuleButton(I18n.t("ASS样式", "ASS Style")) { panels.open(PlayerPanelController.Mode.SUB_STYLE_ASS) }
+        srtStyleBtn = createCapsuleButton(I18n.t("SRT样式", "SRT Style")) { panels.open(PlayerPanelController.Mode.SUB_STYLE_SRT) }
         audioBtn = createCapsuleButton(I18n.t("音轨", "Audio")) { panels.open(PlayerPanelController.Mode.AUDIO) }
         ratioBtn = createCapsuleButton(I18n.t("比例：${aspectMode.label}", "Aspect: ${aspectMode.label}")) {
             panels.open(PlayerPanelController.Mode.RATIO)
@@ -745,24 +765,54 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         capsuleRow.addView(subTrackBtn)
         capsuleRow.addView(subSyncBtn)
-        capsuleRow.addView(subStyleBtn)
+        capsuleRow.addView(assStyleBtn)
+        capsuleRow.addView(srtStyleBtn)
         capsuleRow.addView(audioBtn)
         capsuleRow.addView(ratioBtn)
         capsuleRow.addView(debugBtn)
         if (playlist.size > 1) capsuleRow.addView(episodeBtn)
         setCapsulesFocusable(false)
 
-        hudLayout.addView(capsuleRow)
+        capsuleScroll.addView(capsuleRow)
+        hudLayout.addView(capsuleScroll)
         rootLayout.addView(hudLayout)
 
         setContentView(rootLayout)
     }
 
+    private fun buildStyleButtonLabel(base: String, active: Boolean): CharSequence {
+        if (!active) return base
+        val sb = SpannableStringBuilder("$base ●")
+        sb.setSpan(
+            ForegroundColorSpan(Color.parseColor("#40C4FF")),
+            base.length + 1,
+            sb.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return sb
+    }
+
+    private fun updateStyleButtonBadges() {
+        if (!::assStyleBtn.isInitialized || !::srtStyleBtn.isInitialized || !::subtitles.isInitialized) return
+        val fmt = subtitles.activeSubtitleFormat()
+        assStyleBtn.text = buildStyleButtonLabel(
+            I18n.t("ASS样式", "ASS Style"),
+            fmt == PlayerSubtitleController.ActiveSubtitleFormat.ASS
+        )
+        srtStyleBtn.text = buildStyleButtonLabel(
+            I18n.t("SRT样式", "SRT Style"),
+            fmt == PlayerSubtitleController.ActiveSubtitleFormat.SRT
+        )
+    }
+
     private fun renderSubtitlesNow() {
         if (!::subtitles.isInitialized) return
-        val styleOpen = ::panels.isInitialized && panels.isStyleOpen
-        val focusingAss = ::panels.isInitialized && panels.isFocusingAssScale()
-        subtitles.renderNow(allowPreview = styleOpen, focusingAssScale = focusingAss)
+        val previewMode = if (::panels.isInitialized) {
+            panels.activeStylePreviewMode()
+        } else {
+            PlayerSubtitleController.StylePreviewMode.NONE
+        }
+        subtitles.renderNow(previewMode = previewMode)
     }
 
     // ==================== 字幕同步专属五轴播放控制（绝不弹底栏） ====================
@@ -1151,7 +1201,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             )
             titleText.visibility = View.GONE
             hintText.visibility = View.GONE
-            capsuleRow.visibility = View.GONE
+            capsuleScroll.visibility = View.GONE
         } else {
             hudLayout.setBackgroundColor(Color.parseColor("#CC0F1115"))
             hudLayout.setPadding(
@@ -1162,7 +1212,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             )
             titleText.visibility = View.VISIBLE
             hintText.visibility = View.VISIBLE
-            capsuleRow.visibility = View.VISIBLE
+            capsuleScroll.visibility = View.VISIBLE
         }
     }
 
@@ -1349,7 +1399,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun setCapsulesFocusable(enabled: Boolean) {
-        val all = listOf(subTrackBtn, subSyncBtn, subStyleBtn, audioBtn, ratioBtn, debugBtn, episodeBtn)
+        val all = listOf(subTrackBtn, subSyncBtn, assStyleBtn, srtStyleBtn, audioBtn, ratioBtn, debugBtn, episodeBtn)
         all.forEach { btn ->
             btn.isFocusable = enabled
             btn.isFocusableInTouchMode = false
@@ -2413,6 +2463,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun saveCurrentProgress(positionMs: Long, durationMs: Long) {
         val delay = if (::subtitles.isInitialized) subtitles.delayMs else 0L
+        if (::subtitles.isInitialized) {
+            subtitles.snapshotCurrentMovieSettings()
+        }
         if (durationMs <= 0L && delay == 0L) return
         AppStore.saveProgress(
             this,
