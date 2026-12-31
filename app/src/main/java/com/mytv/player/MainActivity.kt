@@ -39,6 +39,7 @@ import org.json.JSONObject
 class MainActivity : Activity() {
 
     private lateinit var qrConfigBtn: Button
+    private lateinit var aboutBtn: Button
     private lateinit var recentSection: LinearLayout
     private lateinit var recentRow: LinearLayout
     private lateinit var gridView: GridView
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private var lastSelectedGridPos: Int = -1
     private var needDefaultFocus: Boolean = true
     private var webServer: WebConfigServer? = null
+    private var aboutServer: AboutLandingServer? = null
     private var qrDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,12 +58,16 @@ class MainActivity : Activity() {
         AnalyticsClient.init(application)
         setupUi()
         requestStoragePermissions()
+        AppAboutManager.refreshAsync(this) { _, _, _ ->
+            if (!isFinishing) updateAboutButtonBadge()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         refreshRecent()
         refreshGrid()
+        updateAboutButtonBadge()
         needDefaultFocus = true
         if (hasWindowFocus()) {
             triggerDefaultHomeFocusIfNeeded()
@@ -78,6 +84,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         webServer?.stop()
+        aboutServer?.stop()
     }
 
     private fun triggerDefaultHomeFocusIfNeeded() {
@@ -164,6 +171,8 @@ class MainActivity : Activity() {
         addTopBtn(I18n.t("+ 连接网络源", "+ Network")) { showAddRemoteDialog() }
         addTopBtn(I18n.t("+ 本地 / U盘", "+ Local / USB")) { showLocalFolderPicker() }
         addTopBtn(I18n.t("设置", "Settings")) { showSettingsDialog() }
+        aboutBtn = addTopBtn(I18n.t("关于", "About")) { showAboutDialog() }
+        updateAboutButtonBadge()
         root.addView(topBar)
 
         recentSection = LinearLayout(this).apply {
@@ -1225,7 +1234,6 @@ class MainActivity : Activity() {
     }
 
     private fun showSettingsDialog() {
-        val repoUrl = "https://github.com/birdstudy-nj/ShellPlayer"
         val settings = AppStore.getSettings(this)
         val initialLang = AppLanguage.fromCode(settings.language)
         var selectedLang = initialLang
@@ -1672,52 +1680,6 @@ class MainActivity : Activity() {
             setPadding(0, UiKit.dp(this@MainActivity, 2), 0, UiKit.dp(this@MainActivity, 4))
         })
 
-        // 4. 关于卡片（左右布局 + 精简版本号 + 直出二维码）
-        container.addView(UiKit.fieldLabel(this, I18n.t("关于 ${I18n.appName()}", "About ${I18n.appName()}")))
-        val aboutCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = UiKit.roundedBg(this@MainActivity, UiKit.BG_CARD, 8, UiKit.BORDER_NORMAL, 1)
-            setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 11), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 11))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) }
-        }
-
-        val aboutLeft = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = UiKit.dp(this@MainActivity, 14)
-            }
-        }
-        aboutLeft.addView(TextView(this).apply {
-            text = I18n.t("当前版本：v${BuildConfig.VERSION_NAME}", "Version: v${BuildConfig.VERSION_NAME}")
-            textSize = 14f
-            setTextColor(UiKit.TEXT_PRIMARY)
-        })
-        aboutLeft.addView(TextView(this).apply {
-            text = repoUrl
-            textSize = 13f
-            setTextColor(Color.parseColor("#64B5F6"))
-            setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 6))
-        })
-        aboutLeft.addView(TextView(this).apply {
-            text = I18n.t("手机扫码访问项目主页 · 点亮 Star 支持开源项目", "Scan QR with phone to visit GitHub & Star the project")
-            textSize = 12f
-            setTextColor(UiKit.TEXT_SECONDARY)
-        })
-        aboutCard.addView(aboutLeft)
-
-        val qrPx = UiKit.dp(this, 96)
-        aboutCard.addView(ImageView(this).apply {
-            setImageBitmap(WebConfigServer.generateQrBitmap(repoUrl, qrPx))
-            setBackgroundColor(Color.WHITE)
-            setPadding(UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 5))
-            layoutParams = LinearLayout.LayoutParams(qrPx, qrPx)
-        })
-        container.addView(aboutCard)
-
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setCustomTitle(UiKit.dialogTitleView(this, I18n.t("播放器设置", "Player Settings")))
             .setView(scroll.apply { addView(container) })
@@ -1787,4 +1749,227 @@ class MainActivity : Activity() {
         container.addView(btnRow)
         UiKit.showDarkDialog(dialog)
     }
+    private fun updateAboutButtonBadge() {
+        if (!::aboutBtn.isInitialized) return
+        val base = I18n.t("关于", "About")
+        if (AppAboutManager.hasUpdate(this)) {
+            val sb = SpannableStringBuilder("$base ●")
+            sb.setSpan(
+                ForegroundColorSpan(Color.parseColor("#FF5252")),
+                base.length + 1,
+                sb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            aboutBtn.text = sb
+        } else {
+            aboutBtn.text = base
+        }
+    }
+
+    private fun showAboutDialog() {
+        aboutServer?.stop()
+        val server = AboutLandingServer(this)
+        val landingUrl = server.start()
+        aboutServer = server
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(
+                UiKit.dp(this@MainActivity, 22),
+                UiKit.dp(this@MainActivity, 12),
+                UiKit.dp(this@MainActivity, 22),
+                UiKit.dp(this@MainActivity, 16)
+            )
+        }
+
+        val versionHeader = TextView(this).apply {
+            text = "${I18n.appName()}  v${BuildConfig.VERSION_NAME}"
+            textSize = 15f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 8))
+        }
+        container.addView(versionHeader)
+
+        val updateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, Color.parseColor("#1D3557"), 8, UiKit.ACCENT_BLUE, 1)
+            setPadding(
+                UiKit.dp(this@MainActivity, 12),
+                UiKit.dp(this@MainActivity, 9),
+                UiKit.dp(this@MainActivity, 12),
+                UiKit.dp(this@MainActivity, 9)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) }
+            visibility = View.GONE
+        }
+        val updateHeadline = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#69F0AE"))
+        }
+        val updateNotes = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, UiKit.dp(this@MainActivity, 3), 0, 0)
+        }
+        updateBanner.addView(updateHeadline)
+        updateBanner.addView(updateNotes)
+        container.addView(updateBanner)
+
+        // 左右双二维码行：左=外壳Logo（项目主页与下载），右=咖啡图标（支付宝打赏）
+        val qrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val qrSizePx = UiKit.dp(this, 164)
+        val qrFramePad = UiKit.dp(this, 6)
+
+        fun createQrCard(leftMarginDp: Int): Triple<LinearLayout, ImageView, Pair<TextView, TextView>> {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = UiKit.roundedBg(this@MainActivity, UiKit.BG_CARD, 10, UiKit.BORDER_NORMAL, 1)
+                setPadding(
+                    UiKit.dp(this@MainActivity, 14),
+                    UiKit.dp(this@MainActivity, 14),
+                    UiKit.dp(this@MainActivity, 14),
+                    UiKit.dp(this@MainActivity, 12)
+                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (leftMarginDp > 0) leftMargin = UiKit.dp(this@MainActivity, leftMarginDp)
+                }
+            }
+            val qrIv = ImageView(this).apply {
+                setBackgroundColor(Color.WHITE)
+                setPadding(qrFramePad, qrFramePad, qrFramePad, qrFramePad)
+                layoutParams = LinearLayout.LayoutParams(qrSizePx, qrSizePx)
+            }
+            val titleTv = TextView(this).apply {
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setTextColor(UiKit.TEXT_PRIMARY)
+                setPadding(0, UiKit.dp(this@MainActivity, 10), 0, UiKit.dp(this@MainActivity, 4))
+            }
+            val subTv = TextView(this).apply {
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setTextColor(UiKit.TEXT_SECONDARY)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            card.addView(qrIv)
+            card.addView(titleTv)
+            card.addView(subTv)
+            return Triple(card, qrIv, titleTv to subTv)
+        }
+
+        val (leftCard, leftQrIv, leftTexts) = createQrCard(leftMarginDp = 0)
+        val (rightCard, rightQrIv, rightTexts) = createQrCard(leftMarginDp = 14)
+        qrRow.addView(leftCard)
+        qrRow.addView(rightCard)
+        container.addView(qrRow)
+
+        fun bindContent(cfg: AppRemoteConfig) {
+            val hasNew = AppAboutManager.hasUpdate(cfg)
+            if (hasNew) {
+                updateBanner.visibility = View.VISIBLE
+                val tagText = cfg.releaseTag.ifBlank { "v${cfg.latestVersion}" }
+                updateHeadline.text = I18n.t("发现新版本 $tagText", "New Version Available: $tagText")
+                if (cfg.releaseTitle.isNotBlank()) {
+                    updateNotes.text = cfg.releaseTitle
+                    updateNotes.visibility = View.VISIBLE
+                } else {
+                    updateNotes.visibility = View.GONE
+                }
+            } else {
+                updateBanner.visibility = View.GONE
+            }
+
+            // 左侧：外壳播放器 Logo 二维码（同 Wi-Fi 打开本地落地页；无局域网时退回 GitHub 主页）
+            val leftTargetUrl = landingUrl ?: cfg.githubUrl
+            leftQrIv.setImageBitmap(AppAboutManager.generateAppLogoQr(this, leftTargetUrl, qrSizePx))
+            leftTexts.first.text = if (hasNew) {
+                val tagText = cfg.releaseTag.ifBlank { "v${cfg.latestVersion}" }
+                I18n.t("扫码下载新版 $tagText", "Scan to Get $tagText")
+            } else {
+                I18n.t("GitHub 主页与下载", "GitHub & Download")
+            }
+            leftTexts.first.setTextColor(if (hasNew) Color.parseColor("#69F0AE") else UiKit.TEXT_PRIMARY)
+            leftTexts.second.text = if (landingUrl != null) {
+                I18n.t("手机同 Wi-Fi 扫码获取主页与双线下载\n$landingUrl", "Scan on same Wi-Fi for repo & downloads\n$landingUrl")
+            } else {
+                I18n.t("手机扫码访问 GitHub 开源主页", "Scan to visit GitHub repository")
+            }
+
+            // 右侧：咖啡图标支付宝打赏码
+            val donateUrl = if (I18n.isChinese()) cfg.donateZh else cfg.donateEn
+            rightQrIv.setImageBitmap(AppAboutManager.generateCoffeeQr(donateUrl, qrSizePx))
+            rightTexts.first.text = if (I18n.isChinese()) cfg.donateTipZh else cfg.donateTipEn
+            rightTexts.second.text = I18n.t("支付宝扫码请作者喝杯咖啡", "Scan with Alipay to support")
+        }
+
+        bindContent(AppAboutManager.getCachedConfig(this))
+
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
+            .setCustomTitle(UiKit.dialogTitleView(this, I18n.t("关于 ${I18n.appName()}", "About ${I18n.appName()}")))
+            .setView(container)
+            .setOnDismissListener {
+                aboutServer?.stop()
+                aboutServer = null
+            }
+            .create()
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, UiKit.dp(this@MainActivity, 14), 0, 0)
+        }
+
+        lateinit var checkBtn: Button
+        checkBtn = UiKit.tvButton(this, I18n.t("检查更新", "Check Updates")) {
+            checkBtn.isEnabled = false
+            checkBtn.text = I18n.t("检查中...", "Checking...")
+            AppAboutManager.refreshAsync(this) { cfg, _, success ->
+                if (isFinishing || !dialog.isShowing) return@refreshAsync
+                checkBtn.isEnabled = true
+                checkBtn.text = I18n.t("检查更新", "Check Updates")
+                bindContent(cfg)
+                updateAboutButtonBadge()
+                val msg = when {
+                    !success -> I18n.t("检查更新失败，请确认网络连接", "Update check failed, please check network")
+                    AppAboutManager.hasUpdate(cfg) -> {
+                        val tagText = cfg.releaseTag.ifBlank { "v${cfg.latestVersion}" }
+                        I18n.t("发现新版本：$tagText", "New version found: $tagText")
+                    }
+                    else -> I18n.t("当前已是最新版本（v${BuildConfig.VERSION_NAME}）", "Already up to date (v${BuildConfig.VERSION_NAME})")
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnRow.addView(checkBtn)
+
+        val closeBtn = UiKit.tvButton(this, I18n.t("关闭", "Close"), normalColor = UiKit.ACCENT_BLUE) {
+            dialog.dismiss()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = UiKit.dp(this@MainActivity, 10) }
+        }
+        btnRow.addView(closeBtn)
+        container.addView(btnRow)
+
+        UiKit.showDarkDialog(dialog)
+        closeBtn.post { closeBtn.requestFocusFromTouch() }
+    }
+
 }
