@@ -132,6 +132,14 @@ object SubtitleFontManager {
         prefs(context).edit().putString(KEY_EN_FONT, fontId).apply()
     }
 
+    fun resetCnSelection(context: Context) {
+        prefs(context).edit().putString(KEY_CN_FONT, FONT_SYSTEM).apply()
+    }
+
+    fun resetEnSelection(context: Context) {
+        prefs(context).edit().putString(KEY_EN_FONT, FONT_FOLLOW_CN).apply()
+    }
+
     fun resetSelection(context: Context) {
         prefs(context).edit()
             .putString(KEY_CN_FONT, FONT_SYSTEM)
@@ -140,7 +148,7 @@ object SubtitleFontManager {
     }
 
     /**
-     * 中文可选字体顺序：已上传/导入自定义字体 -> 系统默认(黑体/衬线/窄体/等宽) -> 其他已识别/未识别系统中文字体
+     * 主字幕(中文)可选字体顺序：已上传/导入自定义字体 -> 系统默认(黑体/衬线/窄体/等宽) -> 其他已识别/未识别系统中文字体
      */
     fun getCnFontChoices(context: Context): List<FontChoice> {
         val list = mutableListOf<FontChoice>()
@@ -158,11 +166,11 @@ object SubtitleFontManager {
     }
 
     /**
-     * 英文可选字体顺序：跟随中文 -> 已上传/导入自定义字体 -> 系统默认(黑体/衬线/窄体/等宽) -> 其他系统拉丁字体
+     * 次字幕(英文)可选字体顺序：跟随主字幕 -> 已上传/导入自定义字体 -> 系统默认(黑体/衬线/窄体/等宽) -> 其他系统拉丁字体
      */
     fun getEnFontChoices(context: Context): List<FontChoice> {
         val list = mutableListOf<FontChoice>()
-        list.add(FontChoice(FONT_FOLLOW_CN, I18n.t("跟随中文", "Follow CN")))
+        list.add(FontChoice(FONT_FOLLOW_CN, I18n.t("跟随主字幕", "Follow Primary")))
         listFonts(context).forEach { f ->
             list.add(FontChoice(f.fileName, f.displayName))
         }
@@ -183,7 +191,7 @@ object SubtitleFontManager {
 
     fun labelForId(id: String, isEnglish: Boolean = false): String {
         return when (id) {
-            FONT_FOLLOW_CN -> I18n.t("跟随中文", "Follow CN")
+            FONT_FOLLOW_CN -> I18n.t("跟随主字幕", "Follow Primary")
             FONT_SYSTEM -> I18n.t("黑体 (系统默认)", "Sans-Serif (Default)")
             FONT_SYS_SERIF -> if (isEnglish) I18n.t("衬线", "Serif") else I18n.t("衬线 (宋体)", "Serif")
             FONT_SYS_CONDENSED -> I18n.t("窄体", "Condensed")
@@ -467,17 +475,14 @@ object SubtitleFontManager {
                 if (VARIANT_SKIP_REGEX.containsMatchIn(lowerBase)) continue
 
                 if (forChinese) {
-                    // 纯小语种 Noto 字体直接跳过，避免无谓读取
                     if ((lowerBase.startsWith("notosans") || lowerBase.startsWith("notoserif")) &&
                         !CJK_HINT_KEYWORDS.any { lowerBase.contains(it) }
                     ) {
                         continue
                     }
-                    // 中文字体文件通常至少 800KB 以上，再通过 SFNT cmap 实测是否真正包含「中」「国」字形
                     if (size < 800L * 1024L) continue
                     if (!fontFileContainsCodepoints(f, intArrayOf(0x4E2D, 0x56FD))) continue
                 } else {
-                    // 英文列表跳过非拉丁 Noto 小语种与 CJK 超大字体（中文字体在中文分组或跟随中文中已覆盖）
                     if ((lowerBase.startsWith("notosans") || lowerBase.startsWith("notoserif")) &&
                         !lowerBase.contains("latin") && !lowerBase.contains("display") && !lowerBase.contains("mono")
                     ) {
@@ -502,7 +507,6 @@ object SubtitleFontManager {
             }
         }
 
-        // 已识别的常见系统字体排前面，无法识别名称的排在后面
         val sorted = result.sortedWith(
             compareByDescending<ScannedSysFont> { it.recognized }.thenBy { it.sortKey }
         )
@@ -570,7 +574,7 @@ object SubtitleFontManager {
                 raf.readFully(tagBytes)
                 val tag = String(tagBytes, Charsets.US_ASCII)
                 if (tag == "ttcf") {
-                    raf.skipBytes(4) // major/minor version
+                    raf.skipBytes(4)
                     val numFonts = readUInt32(raf).coerceAtMost(12L).toInt()
                     if (numFonts <= 0) return false
                     val offsets = LongArray(numFonts) { readUInt32(raf) }
@@ -603,9 +607,9 @@ object SubtitleFontManager {
         for (i in 0 until numTables) {
             if (raf.filePointer + 16L > fileLen) break
             raf.readFully(tagBuf)
-            raf.skipBytes(4) // checksum
+            raf.skipBytes(4)
             val off = readUInt32(raf)
-            raf.skipBytes(4) // length
+            raf.skipBytes(4)
             if (tagBuf[0] == 'c'.code.toByte() &&
                 tagBuf[1] == 'm'.code.toByte() &&
                 tagBuf[2] == 'a'.code.toByte() &&
@@ -719,5 +723,4 @@ object SubtitleFontManager {
             ((buf[off + 2].toLong() and 0xFF) shl 8) or
             (buf[off + 3].toLong() and 0xFF)
     }
-
 }
