@@ -49,6 +49,13 @@ class SubtitleOverlayView(context: Context) : View(context) {
         refreshCustomFonts()
     }
 
+    private data class PendingLine(
+        val line: SubtitleLine,
+        val preserveAss: Boolean,
+        val langStyle: SubtitleLangStyle,
+        val isEnglishLine: Boolean
+    )
+
     private data class MeasuredRow(
         val spans: List<SubtitleSpan>,
         val totalWidth: Float,
@@ -85,15 +92,20 @@ class SubtitleOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (activeCues.isEmpty() || width <= 0 || height <= 0) return
 
-        val effectiveBilingual = trackIsBilingual || activeCues.any { cue ->
+        // 同时兼容单条双行与两条同时间戳重叠（分别装英文和中文）的双语 ASS
+        val hasBothAcrossActive = run {
             var hasCn = false
             var hasEn = false
-            for (l in cue.lines) {
-                if (l.role == SubtitleLineRole.CN) hasCn = true
-                else if (l.role == SubtitleLineRole.EN) hasEn = true
+            for (cue in activeCues) {
+                for (l in cue.lines) {
+                    if (l.role == SubtitleLineRole.CN) hasCn = true
+                    else if (l.role == SubtitleLineRole.EN) hasEn = true
+                }
+                if (hasCn && hasEn) break
             }
             hasCn && hasEn
         }
+        val effectiveBilingual = trackIsBilingual || hasBothAcrossActive
 
         val maxLineWidth = width * 0.88f
         val bottomCues = activeCues.filter { !it.alignTop }
@@ -138,7 +150,7 @@ class SubtitleOverlayView(context: Context) : View(context) {
         bilingualMode: BilingualDisplayMode,
         applyBilingualFilter: Boolean
     ): List<MeasuredRow> {
-        val result = mutableListOf<MeasuredRow>()
+        val pending = mutableListOf<PendingLine>()
         val primaryStyle = settings.cnStyle
         val secondaryStyle = settings.enStyle.resolveWithPrimary(primaryStyle)
 
@@ -157,8 +169,21 @@ class SubtitleOverlayView(context: Context) : View(context) {
             for (line in linesToRender) {
                 val isEn = effectiveBilingual && line.role == SubtitleLineRole.EN
                 val langStyle = if (isEn) secondaryStyle else primaryStyle
-                wrapLine(line, preserveAss, langStyle, isEn, maxWidth, result)
+                pending.add(PendingLine(line, preserveAss, langStyle, isEn))
             }
+        }
+
+        // SRT 样式渲染下（含 SRT 字幕，以及 ASS 切为底部/全部 SRT 样式时），
+        // 统一将底部双语规范为「主字幕(中文)在上、次字幕(英文)在下」
+        val ordered = if (applyBilingualFilter && effectiveBilingual && pending.size > 1 && pending.none { it.preserveAss }) {
+            pending.filter { !it.isEnglishLine } + pending.filter { it.isEnglishLine }
+        } else {
+            pending
+        }
+
+        val result = mutableListOf<MeasuredRow>()
+        for (item in ordered) {
+            wrapLine(item.line, item.preserveAss, item.langStyle, item.isEnglishLine, maxWidth, result)
         }
         return result
     }
