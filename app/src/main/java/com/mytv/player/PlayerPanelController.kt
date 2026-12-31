@@ -3,6 +3,8 @@ package com.mytv.player
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -79,17 +81,21 @@ class PlayerPanelController(
         fun playlist(): List<PlaylistItem>
         fun currentPlaylistIndex(): Int
         fun mediaSummary(): String
+        fun isPlayingNow(): Boolean
 
         fun onBeforePanelOpen()
         fun onRefreshAudioTracks()
         fun onAudioSelected(item: AudioItem)
         fun onAspectRatioSelected(mode: AspectMode, closeAfter: Boolean)
         fun onEpisodeSelected(index: Int)
+        fun onSyncTogglePlayPause(): Boolean
+        fun onSyncQuickJump(deltaMs: Long)
         fun onSaveProgress()
         fun onRenderSubtitles()
         fun showAlert(message: String, durationMs: Long = 2_000L)
     }
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val iconArrowLeftBlue: Drawable = UiKit.createArrowLeftIcon(context, 12, UiKit.ACCENT_BLUE)
     private val iconArrowRightBlue: Drawable = UiKit.createArrowRightIcon(context, 12, UiKit.ACCENT_BLUE)
     private val iconArrowLeftWhite: Drawable = UiKit.createArrowLeftIcon(context, 12, UiKit.TEXT_PRIMARY)
@@ -111,13 +117,23 @@ class PlayerPanelController(
     private var selectedIndex: Int = 0
     private val rows = mutableListOf<LinearLayout>()
     private val styleRowHolders = mutableListOf<StyleRowHolder>()
+
+    // 五轴字幕同步视图与限频状态
     private var syncStatusTextView: TextView? = null
-    private var syncAccelTextView: TextView? = null
-    private var debugAccessUrl: String? = null
-    private var syncHoldStartMs: Long = 0L
+    private var syncUpBtn: LinearLayout? = null
+    private var syncDownBtn: LinearLayout? = null
+    private var syncLeftBtn: LinearLayout? = null
+    private var syncRightBtn: LinearLayout? = null
+    private var syncCenterBtn: LinearLayout? = null
+    private var syncCenterTextView: TextView? = null
+    private val syncFlashTimers = mutableMapOf<View, Runnable>()
     private var syncLastStepMs: Long = 0L
+    private var syncLastJumpKeyMs: Long = 0L
+
+    private var debugAccessUrl: String? = null
 
     val isOpen: Boolean get() = activeMode != Mode.NONE
+    val isSyncOpen: Boolean get() = activeMode == Mode.SUB_SYNC
     val isStyleOpen: Boolean get() = activeMode == Mode.SUB_STYLE
     val isDebugOpen: Boolean get() = activeMode == Mode.DEBUG
     val isTrackOpen: Boolean get() = activeMode == Mode.SUB_TRACK
@@ -212,14 +228,15 @@ class PlayerPanelController(
         if (mode == Mode.DEBUG) {
             debugAccessUrl = PlaybackDebugRecorder.startWebServer()
         }
-        syncHoldStartMs = 0L
+        syncLastStepMs = 0L
+        syncLastJumpKeyMs = 0L
 
         val screenW = context.resources.displayMetrics.widthPixels
         val targetWidth = when (mode) {
+            Mode.SUB_SYNC ->
+                (screenW * 0.23f).toInt().coerceIn(UiKit.dp(context, 212), UiKit.dp(context, 248))
             Mode.RATIO ->
                 (screenW * 0.25f).toInt().coerceIn(UiKit.dp(context, 250), UiKit.dp(context, 350))
-            Mode.SUB_SYNC ->
-                (screenW * 0.32f).toInt().coerceIn(UiKit.dp(context, 330), UiKit.dp(context, 440))
             Mode.DEBUG ->
                 (screenW * 0.34f).toInt().coerceIn(UiKit.dp(context, 320), UiKit.dp(context, 420))
             Mode.SUB_STYLE ->
@@ -231,6 +248,22 @@ class PlayerPanelController(
         lp.width = targetWidth
         card.layoutParams = lp
 
+        if (mode == Mode.SUB_SYNC) {
+            card.setPadding(
+                UiKit.dp(context, 12),
+                UiKit.dp(context, 10),
+                UiKit.dp(context, 12),
+                UiKit.dp(context, 10)
+            )
+        } else {
+            card.setPadding(
+                UiKit.dp(context, 16),
+                UiKit.dp(context, 14),
+                UiKit.dp(context, 16),
+                UiKit.dp(context, 12)
+            )
+        }
+
         rebuild()
         card.visibility = View.VISIBLE
         host.onRenderSubtitles()
@@ -240,8 +273,10 @@ class PlayerPanelController(
         if (activeMode == Mode.NONE) return
         val wasSync = activeMode == Mode.SUB_SYNC
         val wasDebug = activeMode == Mode.DEBUG
+        clearSyncFlashTimers()
         activeMode = Mode.NONE
-        syncHoldStartMs = 0L
+        syncLastStepMs = 0L
+        syncLastJumpKeyMs = 0L
         card.visibility = View.GONE
         if (wasDebug) {
             PlaybackDebugRecorder.stopWebServer()
@@ -254,12 +289,19 @@ class PlayerPanelController(
     }
 
     fun rebuild() {
+        clearSyncFlashTimers()
         contentBox.removeAllViews()
         rows.clear()
         styleRowHolders.clear()
         syncStatusTextView = null
-        syncAccelTextView = null
+        syncUpBtn = null
+        syncDownBtn = null
+        syncLeftBtn = null
+        syncRightBtn = null
+        syncCenterBtn = null
+        syncCenterTextView = null
         subTitleView.visibility = View.GONE
+        footerView.visibility = View.VISIBLE
 
         when (activeMode) {
             Mode.SUB_TRACK -> buildSubtitleTrackPanel()
@@ -281,6 +323,15 @@ class PlayerPanelController(
         if (activeMode == Mode.SUB_STYLE) {
             updateStylePanelSubtitleTip()
             refreshStyleRowValues()
+        }
+    }
+
+    fun updateSyncPlayState(isPlaying: Boolean) {
+        if (activeMode != Mode.SUB_SYNC) return
+        syncCenterTextView?.text = if (isPlaying) {
+            I18n.t("暂停", "Pause")
+        } else {
+            I18n.t("播放", "Play")
         }
     }
 
@@ -311,10 +362,20 @@ class PlayerPanelController(
         }
         return when (activeMode) {
             Mode.SUB_SYNC -> {
+                val rep = event?.repeatCount ?: 0
                 when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> handleSyncKeyStep(-1, event?.repeatCount ?: 0)
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> handleSyncKeyStep(+1, event?.repeatCount ?: 0)
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> resetSyncOffset()
+                    KeyEvent.KEYCODE_DPAD_UP -> handleSyncKeyStep(+1, rep)
+                    KeyEvent.KEYCODE_DPAD_DOWN -> handleSyncKeyStep(-1, rep)
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND ->
+                        handleSyncJumpKey(-10_000L, rep)
+                    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ->
+                        handleSyncJumpKey(+10_000L, rep)
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_SPACE -> {
+                        if (rep == 0) triggerSyncTogglePlayPause()
+                    }
                 }
                 true
             }
@@ -408,12 +469,20 @@ class PlayerPanelController(
     }
 
     fun handleKeyUp(keyCode: Int): Boolean {
-        if (activeMode == Mode.SUB_SYNC &&
-            (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
-        ) {
-            syncHoldStartMs = 0L
-            syncAccelTextView?.visibility = View.GONE
-            return true
+        if (activeMode == Mode.SUB_SYNC) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    syncLastStepMs = 0L
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_MEDIA_REWIND,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    syncLastJumpKeyMs = 0L
+                    return true
+                }
+            }
         }
         return false
     }
@@ -552,191 +621,249 @@ class PlayerPanelController(
         footerView.text = I18n.t("上下选择 · 确定生效 · 返回关闭", "Up/Down select · OK apply · Back close")
     }
 
+    // ==================== 五轴瘦身字幕同步面板 ====================
+
+    private fun normalSyncPillBg(isCenter: Boolean): Drawable {
+        return if (isCenter) {
+            UiKit.roundedBg(context, Color.parseColor("#26354D"), 6, Color.parseColor("#3B5578"), 1)
+        } else {
+            UiKit.roundedBg(context, Color.parseColor("#222B3B"), 6, UiKit.BORDER_NORMAL, 1)
+        }
+    }
+
+    private fun flashSyncButton(view: View?, isCenter: Boolean = false) {
+        if (view == null) return
+        syncFlashTimers.remove(view)?.let { uiHandler.removeCallbacks(it) }
+        view.background = UiKit.roundedBg(context, Color.parseColor("#1D4E89"), 6, UiKit.ACCENT_BLUE, 2)
+        val revert = Runnable {
+            syncFlashTimers.remove(view)
+            view.background = normalSyncPillBg(isCenter)
+        }
+        syncFlashTimers[view] = revert
+        uiHandler.postDelayed(revert, 180L)
+    }
+
+    private fun clearSyncFlashTimers() {
+        syncFlashTimers.values.forEach { uiHandler.removeCallbacks(it) }
+        syncFlashTimers.clear()
+    }
+
     private fun buildSubtitleSyncPanel() {
         val subs = host.subtitles()
         titleView.text = I18n.t("字幕同步", "Subtitle Sync")
         subTitleView.visibility = View.GONE
+        footerView.visibility = View.GONE
 
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = UiKit.roundedBg(context, UiKit.BG_CARD, 8, UiKit.ACCENT_BLUE, 1)
             setPadding(
-                UiKit.dp(context, 12),
-                UiKit.dp(context, 14),
-                UiKit.dp(context, 12),
-                UiKit.dp(context, 14)
+                UiKit.dp(context, 8),
+                UiKit.dp(context, 10),
+                UiKit.dp(context, 8),
+                UiKit.dp(context, 10)
             )
         }
 
         val statusTv = TextView(context).apply {
             text = subs.formatSyncLabel(subs.delayMs)
-            textSize = 21f
+            textSize = 18f
             setTextColor(UiKit.ACCENT_BLUE)
             gravity = Gravity.CENTER
             isSingleLine = true
+            setPadding(0, 0, 0, UiKit.dp(context, 8))
         }
         syncStatusTextView = statusTv
         box.addView(statusTv)
 
-        val arrowPx = UiKit.dp(context, 11)
-        val hintRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, UiKit.dp(context, 8), 0, UiKit.dp(context, 6))
-        }
-        hintRow.addView(ImageView(context).apply {
-            setImageDrawable(iconArrowLeftWhite)
-            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                rightMargin = UiKit.dp(context, 4)
-            }
-        })
-        hintRow.addView(TextView(context).apply {
-            text = I18n.t("左键提前(字慢了)", "Earlier (Left)")
-            textSize = 12f
-            isSingleLine = true
-            setTextColor(UiKit.TEXT_PRIMARY)
-        })
-        hintRow.addView(View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(UiKit.dp(context, 12), 1)
-        })
-        hintRow.addView(TextView(context).apply {
-            text = I18n.t("右键推迟(字快了)", "Later (Right)")
-            textSize = 12f
-            isSingleLine = true
-            setTextColor(UiKit.TEXT_PRIMARY)
-        })
-        hintRow.addView(ImageView(context).apply {
-            setImageDrawable(iconArrowRightWhite)
-            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                leftMargin = UiKit.dp(context, 4)
-            }
-        })
-        box.addView(hintRow)
+        val arrowPx = UiKit.dp(context, 10)
 
-        val accelTv = TextView(context).apply {
-            textSize = 11f
-            setTextColor(UiKit.ACCENT_GREEN)
-            gravity = Gravity.CENTER
-            isSingleLine = true
-            setPadding(0, 0, 0, UiKit.dp(context, 6))
-            visibility = View.GONE
-        }
-        syncAccelTextView = accelTv
-        box.addView(accelTv)
-
-        val btnRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = UiKit.dp(context, 4) }
-        }
-
-        fun syncPill(
-            txt: String,
-            leftIcon: Drawable? = null,
-            rightIcon: Drawable? = null,
-            weight: Float = 1f,
+        fun createVerticalAxisBtn(
+            label: String,
+            arrowRotation: Float,
             action: () -> Unit
         ): LinearLayout {
-            val pillArrowPx = UiKit.dp(context, 10)
             return LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 isFocusable = false
                 isClickable = true
-                background = UiKit.roundedBg(context, Color.parseColor("#26354D"), 6, UiKit.BORDER_NORMAL, 1)
+                background = normalSyncPillBg(isCenter = false)
                 setPadding(
-                    UiKit.dp(context, 6),
                     UiKit.dp(context, 8),
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 8)
+                    UiKit.dp(context, 7),
+                    UiKit.dp(context, 8),
+                    UiKit.dp(context, 7)
                 )
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
-                    leftMargin = UiKit.dp(context, 3)
-                    rightMargin = UiKit.dp(context, 3)
-                }
-                if (leftIcon != null) {
-                    addView(ImageView(context).apply {
-                        setImageDrawable(leftIcon)
-                        layoutParams = LinearLayout.LayoutParams(pillArrowPx, pillArrowPx).apply {
-                            rightMargin = UiKit.dp(context, 4)
-                        }
-                    })
-                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                addView(ImageView(context).apply {
+                    setImageDrawable(iconArrowRightWhite)
+                    rotation = arrowRotation
+                    layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                        rightMargin = UiKit.dp(context, 5)
+                    }
+                })
                 addView(TextView(context).apply {
-                    text = txt
+                    text = label
                     textSize = 12f
                     isSingleLine = true
                     setTextColor(UiKit.TEXT_PRIMARY)
                 })
-                if (rightIcon != null) {
-                    addView(ImageView(context).apply {
-                        setImageDrawable(rightIcon)
-                        layoutParams = LinearLayout.LayoutParams(pillArrowPx, pillArrowPx).apply {
-                            leftMargin = UiKit.dp(context, 4)
-                        }
-                    })
-                }
                 setOnClickListener { action() }
             }
         }
 
-        btnRow.addView(syncPill(I18n.t("提前0.1s", "-0.1s"), leftIcon = iconArrowLeftWhite, weight = 1.15f) { stepSyncBy(-100L) })
-        btnRow.addView(syncPill(I18n.t("归零", "Reset"), weight = 0.7f) { resetSyncOffset() })
-        btnRow.addView(syncPill(I18n.t("推迟0.1s", "+0.1s"), rightIcon = iconArrowRightWhite, weight = 1.15f) { stepSyncBy(+100L) })
-        box.addView(btnRow)
+        // 上轴：推迟字幕（字快了，+0.1s）
+        val upBtn = createVerticalAxisBtn(
+            label = I18n.t("上键推迟(字快了)", "Up · Later (+0.1s)"),
+            arrowRotation = -90f
+        ) {
+            stepSyncBy(+100L)
+            flashSyncButton(syncUpBtn)
+        }
+        syncUpBtn = upBtn
+        box.addView(upBtn)
+
+        // 中轴：左 -10s ｜ 中 暂停/播放 ｜ 右 +10s
+        val midRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = UiKit.dp(context, 6)
+                bottomMargin = UiKit.dp(context, 6)
+            }
+        }
+
+        val leftBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isFocusable = false
+            isClickable = true
+            background = normalSyncPillBg(isCenter = false)
+            setPadding(UiKit.dp(context, 4), UiKit.dp(context, 8), UiKit.dp(context, 4), UiKit.dp(context, 8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = UiKit.dp(context, 4)
+            }
+            addView(ImageView(context).apply {
+                setImageDrawable(iconArrowLeftWhite)
+                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                    rightMargin = UiKit.dp(context, 3)
+                }
+            })
+            addView(TextView(context).apply {
+                text = "10s"
+                textSize = 12f
+                isSingleLine = true
+                setTextColor(UiKit.TEXT_PRIMARY)
+            })
+            setOnClickListener { triggerSyncJump(-10_000L) }
+        }
+        syncLeftBtn = leftBtn
+
+        val centerTv = TextView(context).apply {
+            text = if (host.isPlayingNow()) I18n.t("暂停", "Pause") else I18n.t("播放", "Play")
+            textSize = 12f
+            isSingleLine = true
+            setTextColor(Color.parseColor("#E3F2FD"))
+        }
+        syncCenterTextView = centerTv
+
+        val centerBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isFocusable = false
+            isClickable = true
+            background = normalSyncPillBg(isCenter = true)
+            setPadding(UiKit.dp(context, 6), UiKit.dp(context, 8), UiKit.dp(context, 6), UiKit.dp(context, 8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f)
+            addView(centerTv)
+            setOnClickListener { triggerSyncTogglePlayPause() }
+        }
+        syncCenterBtn = centerBtn
+
+        val rightBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isFocusable = false
+            isClickable = true
+            background = normalSyncPillBg(isCenter = false)
+            setPadding(UiKit.dp(context, 4), UiKit.dp(context, 8), UiKit.dp(context, 4), UiKit.dp(context, 8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = UiKit.dp(context, 4)
+            }
+            addView(TextView(context).apply {
+                text = "10s"
+                textSize = 12f
+                isSingleLine = true
+                setTextColor(UiKit.TEXT_PRIMARY)
+            })
+            addView(ImageView(context).apply {
+                setImageDrawable(iconArrowRightWhite)
+                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                    leftMargin = UiKit.dp(context, 3)
+                }
+            })
+            setOnClickListener { triggerSyncJump(+10_000L) }
+        }
+        syncRightBtn = rightBtn
+
+        midRow.addView(leftBtn)
+        midRow.addView(centerBtn)
+        midRow.addView(rightBtn)
+        box.addView(midRow)
+
+        // 下轴：提前字幕（字慢了，-0.1s）
+        val downBtn = createVerticalAxisBtn(
+            label = I18n.t("下键提前(字慢了)", "Down · Earlier (-0.1s)"),
+            arrowRotation = 90f
+        ) {
+            stepSyncBy(-100L)
+            flashSyncButton(syncDownBtn)
+        }
+        syncDownBtn = downBtn
+        box.addView(downBtn)
 
         contentBox.addView(box)
-        footerView.text = I18n.t("短按0.1s · 长按加速 · 确定归零 · 关闭自动记住", "Tap 0.1s · Hold fast · OK reset · Auto-saved")
     }
 
     private fun handleSyncKeyStep(direction: Int, repeatCount: Int) {
         val now = System.currentTimeMillis()
-        if (repeatCount == 0 || syncHoldStartMs == 0L) {
-            syncHoldStartMs = now
-            syncLastStepMs = 0L
-        }
-        if (repeatCount > 0 && now - syncLastStepMs < 130L) return
+        if (repeatCount > 0 && now - syncLastStepMs < 150L) return
         syncLastStepMs = now
+        stepSyncBy(direction * 100L)
+        flashSyncButton(if (direction > 0) syncUpBtn else syncDownBtn)
+    }
 
-        val held = now - syncHoldStartMs
-        val stepMs = when {
-            held >= 2000L -> 1000L
-            held >= 800L -> 500L
-            else -> 100L
-        }
-        stepSyncBy(direction * stepMs)
-        syncAccelTextView?.apply {
-            if (stepMs > 100L) {
-                text = I18n.t(
-                    "加速微调中：当前步进 ${String.format(Locale.US, "%.1fs", stepMs / 1000.0)}",
-                    "Fast step: ${String.format(Locale.US, "%.1fs", stepMs / 1000.0)}"
-                )
-                visibility = View.VISIBLE
-            } else {
-                visibility = View.GONE
-            }
-        }
+    private fun handleSyncJumpKey(deltaMs: Long, repeatCount: Int) {
+        val now = System.currentTimeMillis()
+        if (repeatCount > 0 && now - syncLastJumpKeyMs < 320L) return
+        syncLastJumpKeyMs = now
+        triggerSyncJump(deltaMs)
+    }
+
+    private fun triggerSyncJump(deltaMs: Long) {
+        flashSyncButton(if (deltaMs < 0L) syncLeftBtn else syncRightBtn)
+        host.onSyncQuickJump(deltaMs)
+        updateSyncPlayState(true)
+    }
+
+    private fun triggerSyncTogglePlayPause() {
+        flashSyncButton(syncCenterBtn, isCenter = true)
+        val nowPlaying = host.onSyncTogglePlayPause()
+        updateSyncPlayState(nowPlaying)
     }
 
     private fun stepSyncBy(deltaMs: Long) {
         val subs = host.subtitles()
         subs.stepSyncBy(deltaMs)
         syncStatusTextView?.text = subs.formatSyncLabel(subs.delayMs)
-    }
-
-    private fun resetSyncOffset() {
-        val subs = host.subtitles()
-        subs.resetSyncOffset()
-        syncStatusTextView?.text = subs.formatSyncLabel(0L)
-        syncAccelTextView?.apply {
-            text = I18n.t("已归零（正常 0.0s）", "Reset (0.0s)")
-            visibility = View.VISIBLE
-        }
-        host.onSaveProgress()
     }
 
     private fun buildSubtitleStylePanel() {
