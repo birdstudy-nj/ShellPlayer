@@ -196,7 +196,65 @@ object AppAboutManager {
         }
     }
 
-    // ==================== 高容错二维码（居中叠加外壳 Logo / 咖啡图标） ====================
+    // ==================== 统一留白二维码渲染（居中叠加外壳 Logo / 咖啡图标） ====================
+
+    fun renderUniformQrBitmap(
+        content: String,
+        sizePx: Int,
+        errorCorrection: ErrorCorrectionLevel = ErrorCorrectionLevel.M,
+        quietZoneRatio: Float = 0.085f
+    ): Bitmap {
+        val hints = EnumMap<EncodeHintType, Any>(EncodeHintType::class.java).apply {
+            put(EncodeHintType.ERROR_CORRECTION, errorCorrection)
+            put(EncodeHintType.MARGIN, 0)
+            put(EncodeHintType.CHARACTER_SET, "UTF-8")
+        }
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 1, 1, hints)
+        val mw = matrix.width
+        val mh = matrix.height
+
+        var minX = mw
+        var minY = mh
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until mh) {
+            for (x in 0 until mw) {
+                if (matrix.get(x, y)) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        val cropW = (maxX - minX + 1).coerceAtLeast(1)
+        val cropH = (maxY - minY + 1).coerceAtLeast(1)
+
+        val rawBmp = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
+        val rawPixels = IntArray(cropW * cropH)
+        for (y in 0 until cropH) {
+            val rowOff = y * cropW
+            for (x in 0 until cropW) {
+                rawPixels[rowOff + x] = if (matrix.get(minX + x, minY + y)) Color.BLACK else Color.WHITE
+            }
+        }
+        rawBmp.setPixels(rawPixels, 0, cropW, 0, 0, cropW, cropH)
+
+        val outBmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBmp)
+        canvas.drawColor(Color.WHITE)
+
+        val quietPx = (sizePx * quietZoneRatio).toInt().coerceAtLeast(4)
+        val destRect = Rect(quietPx, quietPx, sizePx - quietPx, sizePx - quietPx)
+        val paint = Paint().apply {
+            isFilterBitmap = false
+            isAntiAlias = false
+            isDither = false
+        }
+        canvas.drawBitmap(rawBmp, null, destRect, paint)
+        rawBmp.recycle()
+        return outBmp
+    }
 
     fun generateAppLogoQr(context: Context, content: String, sizePx: Int): Bitmap {
         return generateQrWithCenterBadge(content, sizePx) { canvas, innerRect ->
@@ -300,21 +358,12 @@ object AppAboutManager {
         sizePx: Int,
         drawIcon: (Canvas, RectF) -> Unit
     ): Bitmap {
-        val hints = EnumMap<EncodeHintType, Any>(EncodeHintType::class.java).apply {
-            put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.H)
-            put(EncodeHintType.MARGIN, 1)
-            put(EncodeHintType.CHARACTER_SET, "UTF-8")
-        }
-        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(sizePx * sizePx)
-        for (y in 0 until sizePx) {
-            val rowOffset = y * sizePx
-            for (x in 0 until sizePx) {
-                pixels[rowOffset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
-            }
-        }
-        bmp.setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+        val bmp = renderUniformQrBitmap(
+            content = content,
+            sizePx = sizePx,
+            errorCorrection = ErrorCorrectionLevel.H,
+            quietZoneRatio = 0.085f
+        )
 
         val canvas = Canvas(bmp)
         val badgeSize = sizePx * 0.22f
