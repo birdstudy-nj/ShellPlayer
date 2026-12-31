@@ -58,15 +58,23 @@ class PlayerSubtitleController(
     @Volatile private var staticCuesIsBilingual: Boolean = false
     @Volatile var liveSniffer: MkvLiveSubtitleSniffer? = null
 
-    // 从当前电影真实 ASS 轨道采样的底部主/次样式与顶部注释样式（供 ASS 实时预览借鉴）
+    // 从当前电影真实 ASS 轨道采样的底部主/次样式与上下顺序（供 ASS 实时预览 1:1 还原）
+    private val sampleLock = Any()
+    private val liveCnScales = mutableListOf<Float>()
+    private val liveCnColors = mutableListOf<Int?>()
+    private val liveEnScales = mutableListOf<Float>()
+    private val liveEnColors = mutableListOf<Int?>()
+    private var liveEnFirstVotes = 0
+    private var liveCnFirstVotes = 0
+    private var lastLiveSampleSig = Long.MIN_VALUE
+
     @Volatile private var sampledAssCnColor: Int? = null
     @Volatile private var sampledAssCnScale: Float = 1.0f
     @Volatile private var sampledAssEnColor: Int? = null
     @Volatile private var sampledAssEnScale: Float = 0.72f
-    @Volatile private var sampledAssTopColor: Int? = null
-    @Volatile private var sampledAssTopScale: Float = 0.85f
-    @Volatile private var hasSampledAssBottom: Boolean = false
-    @Volatile private var hasSampledAssTop: Boolean = false
+    @Volatile private var sampledAssEnFirst: Boolean = false
+    @Volatile private var hasSampledAssCn: Boolean = false
+    @Volatile private var hasSampledAssEn: Boolean = false
 
     var delayMs: Long = 0L
         private set
@@ -88,52 +96,167 @@ class PlayerSubtitleController(
     }
 
     private fun resetSampledAssStyle() {
+        synchronized(sampleLock) {
+            liveCnScales.clear()
+            liveCnColors.clear()
+            liveEnScales.clear()
+            liveEnColors.clear()
+            liveEnFirstVotes = 0
+            liveCnFirstVotes = 0
+            lastLiveSampleSig = Long.MIN_VALUE
+        }
         sampledAssCnColor = null
         sampledAssCnScale = 1.0f
         sampledAssEnColor = null
         sampledAssEnScale = 0.72f
-        sampledAssTopColor = null
-        sampledAssTopScale = 0.85f
-        hasSampledAssBottom = false
-        hasSampledAssTop = false
+        sampledAssEnFirst = false
+        hasSampledAssCn = false
+        hasSampledAssEn = false
     }
 
-    private fun sampleAssStyleFromCues(cues: List<SubtitleCue>) {
-        if (cues.isEmpty()) return
-        if (hasSampledAssBottom && hasSampledAssTop && sampledAssEnColor != null) return
-        var scanned = 0
-        for (cue in cues) {
-            if (!cue.isAss) continue
-            if (++scanned > 240) break
-            if (cue.alignTop) {
-                if (!hasSampledAssTop) {
-                    val sp = cue.lines.asSequence()
-                        .flatMap { it.spans.asSequence() }
-                        .firstOrNull { it.text.isNotBlank() }
-                    if (sp != null) {
-                        sampledAssTopColor = sp.colorOverride ?: 0xFF80DEEA.toInt()
-                        sampledAssTopScale = sp.relativeScale.coerceIn(0.55f, 1.45f)
-                        hasSampledAssTop = true
-                    }
-                }
-            } else {
-                for (line in cue.lines) {
-                    val sp = line.spans.firstOrNull { it.text.isNotBlank() && it.colorOverride != null }
-                        ?: line.spans.firstOrNull { it.text.isNotBlank() }
-                        ?: continue
-                    if (line.role == SubtitleLineRole.EN) {
-                        if (sampledAssEnColor == null || sp.colorOverride != null) {
-                            sampledAssEnColor = sp.colorOverride ?: 0xFFFFE082.toInt()
-                            sampledAssEnScale = sp.relativeScale.coerceIn(0.50f, 1.30f)
+    private fun primarySpanOf(line: SubtitleLine): SubtitleSpan? {
+        return line.spans
+            .filter { it.text.isNotBlank() }
+            .maxByOrNull { it.text.trim().length }
+    }
+
+    private fun medianFloat(values: List<Float>, fallback: Float): Float {
+        if (values.isEmpty()) return fallback
+        val sorted = values.sorted()
+        return sorted[sorted.size / 2]
+    }
+
+    private fun modeNullableColor(values: List<Int?>): Int? {
+        if (values.isEmpty()) return null
+        val counts = LinkedHashMap<Int?, Int>()
+        for (v in values) {
+            counts[v] = (counts[v] ?: 0) + 1
+        }
+        return counts.maxByOrNull { it.value }?.key
+    }
+
+    /**
+     * 对整条 ASS 静态轨道做统计采样：跳过片头小字，提取正片对白的中位数比例、常见配色和真实的英/中上下顺序
+     */
+    private fun sampleAssStyleFromStaticCues(cues: List<SubtitleCue>) {
+        val bottomAss = cues.filter { !it.alignTop && it.isAss }
+        if (bottomAss.isEmpty()) return
+
+        val skipCount = if (bottomAss.size > 40) minOf(15, bottomAss.size / 10) else 0
+        val endIdx = minOf(bottomAss.size, skipCount + 320)
+
+        val cnScales = mutableListOf<Float>()
+        val cnColors = mutableListOf<Int?>()
+        val enScales = mutableListOf<Float>()
+        val enColors = mutableListOf<Int?>()
+        var enFirstVotes = 0
+        var cnFirstVotes = 0
+
+        var idx = skipCount
+        while (idx < endIdx) {
+            val groupStart = bottomAss[idx].startMs
+            val groupLines = mutableListOf<SubtitleLine>()
+            while (idx < endIdx && kotlin.math.abs(bottomAss[idx].startMs - groupStart) <= 500L) {
+                val c = bottomAss[idx]
+                for (line in c.lines) {
+                    val sp = primarySpanOf(line) ?: continue
+                    val sc = sp.relativeScale.coerceIn(0.45f, 2.80f)
+                    when (line.role) {
+                        SubtitleLineRole.EN -> {
+                            enScales.add(sc)
+                            enColors.add(sp.colorOverride)
                         }
-                    } else if (!hasSampledAssBottom || (sampledAssCnColor == null && sp.colorOverride != null)) {
-                        sampledAssCnColor = sp.colorOverride ?: 0xFFFFFFFF.toInt()
-                        sampledAssCnScale = sp.relativeScale.coerceIn(0.65f, 1.45f)
-                        hasSampledAssBottom = true
+                        SubtitleLineRole.CN -> {
+                            cnScales.add(sc)
+                            cnColors.add(sp.colorOverride)
+                        }
+                        else -> {
+                            if (cnScales.size < 20) {
+                                cnScales.add(sc)
+                                cnColors.add(sp.colorOverride)
+                            }
+                        }
                     }
+                    groupLines.add(line)
+                }
+                idx++
+            }
+            val firstCn = groupLines.indexOfFirst { it.role == SubtitleLineRole.CN }
+            val firstEn = groupLines.indexOfFirst { it.role == SubtitleLineRole.EN }
+            if (firstCn >= 0 && firstEn >= 0) {
+                if (firstEn < firstCn) enFirstVotes++ else cnFirstVotes++
+            }
+        }
+
+        if (cnScales.isNotEmpty()) {
+            sampledAssCnScale = medianFloat(cnScales, 1.0f)
+            sampledAssCnColor = modeNullableColor(cnColors)
+            hasSampledAssCn = true
+        }
+        if (enScales.isNotEmpty()) {
+            sampledAssEnScale = medianFloat(enScales, 0.72f)
+            sampledAssEnColor = modeNullableColor(enColors)
+            hasSampledAssEn = true
+        }
+        if (enFirstVotes > 0 || cnFirstVotes > 0) {
+            sampledAssEnFirst = enFirstVotes > cnFirstVotes
+        }
+    }
+
+    /**
+     * 对流式内嵌 ASS 字幕做增量统计采样（最多采 40 组正片对白后稳定）
+     */
+    private fun sampleAssStyleFromLiveActive(active: List<SubtitleCue>) {
+        val bottomAss = active.filter { !it.alignTop && it.isAss }
+        if (bottomAss.isEmpty()) return
+
+        val sig = bottomAss.first().startMs * 31L + bottomAss.size
+        synchronized(sampleLock) {
+            if (sig == lastLiveSampleSig) return
+            if (liveCnScales.size >= 40 && liveEnScales.size >= 40) return
+            lastLiveSampleSig = sig
+
+            val groupLines = mutableListOf<SubtitleLine>()
+            for (c in bottomAss) {
+                for (line in c.lines) {
+                    val sp = primarySpanOf(line) ?: continue
+                    val sc = sp.relativeScale.coerceIn(0.45f, 2.80f)
+                    when (line.role) {
+                        SubtitleLineRole.EN -> if (liveEnScales.size < 40) {
+                            liveEnScales.add(sc)
+                            liveEnColors.add(sp.colorOverride)
+                        }
+                        SubtitleLineRole.CN -> if (liveCnScales.size < 40) {
+                            liveCnScales.add(sc)
+                            liveCnColors.add(sp.colorOverride)
+                        }
+                        else -> if (liveCnScales.size < 10) {
+                            liveCnScales.add(sc)
+                            liveCnColors.add(sp.colorOverride)
+                        }
+                    }
+                    groupLines.add(line)
                 }
             }
-            if (hasSampledAssBottom && hasSampledAssTop && sampledAssEnColor != null) break
+            val firstCn = groupLines.indexOfFirst { it.role == SubtitleLineRole.CN }
+            val firstEn = groupLines.indexOfFirst { it.role == SubtitleLineRole.EN }
+            if (firstCn >= 0 && firstEn >= 0) {
+                if (firstEn < firstCn) liveEnFirstVotes++ else liveCnFirstVotes++
+            }
+
+            if (liveCnScales.isNotEmpty()) {
+                sampledAssCnScale = medianFloat(liveCnScales, 1.0f)
+                sampledAssCnColor = modeNullableColor(liveCnColors)
+                hasSampledAssCn = true
+            }
+            if (liveEnScales.isNotEmpty()) {
+                sampledAssEnScale = medianFloat(liveEnScales, 0.72f)
+                sampledAssEnColor = modeNullableColor(liveEnColors)
+                hasSampledAssEn = true
+            }
+            if (liveEnFirstVotes > 0 || liveCnFirstVotes > 0) {
+                sampledAssEnFirst = liveEnFirstVotes > liveCnFirstVotes
+            }
         }
     }
 
@@ -339,7 +462,7 @@ class PlayerSubtitleController(
                             staticCues = cues
                             staticCuesIsBilingual = bilingual
                             if (ext == "ass" || ext == "ssa") {
-                                sampleAssStyleFromCues(cues)
+                                sampleAssStyleFromStaticCues(cues)
                             }
                             uiHandler.post {
                                 if (loadGen.get() != gen) return@post
@@ -398,7 +521,7 @@ class PlayerSubtitleController(
                             staticCues = cues
                             staticCuesIsBilingual = bilingual
                             if (isCurrentSubtitleAss()) {
-                                sampleAssStyleFromCues(cues)
+                                sampleAssStyleFromStaticCues(cues)
                             }
                             uiHandler.post {
                                 if (loadGen.get() != gen) return@post
@@ -571,9 +694,9 @@ class PlayerSubtitleController(
             else -> emptyList()
         }
 
-        // 流式内嵌 ASS 字幕随播随采样真实配色与比例
-        if (fmt == ActiveSubtitleFormat.ASS && active.isNotEmpty()) {
-            sampleAssStyleFromCues(active)
+        // 流式内嵌 ASS 字幕随播随增量采样真实正片字号、配色与英/中顺序
+        if (fmt == ActiveSubtitleFormat.ASS && activeOption.kind == SubtitleSourceKind.EMBEDDED_SMB_LIVE && active.isNotEmpty()) {
+            sampleAssStyleFromLiveActive(active)
         }
 
         when (previewMode) {
@@ -588,13 +711,11 @@ class PlayerSubtitleController(
                         overlay.updateCues(buildAssPreviewCues(isCrossFormat = false, isSubOff = false), isBilingualTrack = true)
                     }
                 } else {
-                    // 当前正在播 SRT 时打开 ASS 样式：强制展示 ASS 预览并明确提示仅供参考
                     overlay.updateCues(buildAssPreviewCues(isCrossFormat = true, isSubOff = false), isBilingualTrack = true)
                 }
             }
             StylePreviewMode.SRT -> {
                 if (fmt == ActiveSubtitleFormat.ASS && settings.assOverrideMode == AssOverrideMode.PRESERVE_ALL) {
-                    // 当前是 ASS 保留原样式，改 SRT 样式不会作用于当前画面：强制展示 SRT 参考预览
                     overlay.updateCues(buildSrtPreviewCues(crossFormatReason = SrtPreviewReason.ASS_ORIGINAL), isBilingualTrack = true)
                 } else if (active.isNotEmpty()) {
                     overlay.updateCues(active, isBilingualTrack = isBilingual)
@@ -612,12 +733,10 @@ class PlayerSubtitleController(
     }
 
     private fun buildAssPreviewCues(isCrossFormat: Boolean, isSubOff: Boolean): List<SubtitleCue> {
-        val cnColor = if (!isCrossFormat && hasSampledAssBottom) sampledAssCnColor ?: 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt()
-        val cnScale = if (!isCrossFormat && hasSampledAssBottom) sampledAssCnScale else 1.0f
-        val enColor = if (!isCrossFormat && sampledAssEnColor != null) sampledAssEnColor else 0xFFFFE082.toInt()
-        val enScale = if (!isCrossFormat && sampledAssEnColor != null) sampledAssEnScale else 0.72f
-        val topColor = if (!isCrossFormat && hasSampledAssTop) sampledAssTopColor ?: 0xFF80DEEA.toInt() else 0xFF80DEEA.toInt()
-        val topScale = if (!isCrossFormat && hasSampledAssTop) sampledAssTopScale else 0.85f
+        val cnColor = if (!isCrossFormat && hasSampledAssCn) sampledAssCnColor else 0xFFFFFFFF.toInt()
+        val cnScale = if (!isCrossFormat && hasSampledAssCn) sampledAssCnScale else 1.0f
+        val enColor = if (!isCrossFormat && hasSampledAssEn) sampledAssEnColor else 0xFFFFE082.toInt()
+        val enScale = if (!isCrossFormat && hasSampledAssEn) sampledAssEnScale else 0.72f
 
         val cnText = when {
             isSubOff -> I18n.t("♪ ASS 样式预览（当前已关闭字幕，仅供参考）", "♪ ASS Preview (Subtitles Off · Reference Only)")
@@ -630,38 +749,26 @@ class PlayerSubtitleController(
             else -> "Real-time ASS Bilingual Subtitle Preview"
         }
 
-        val cues = mutableListOf(
+        val cnLine = SubtitleLine(listOf(SubtitleSpan(cnText, cnColor, cnScale)), SubtitleLineRole.CN)
+        val enLine = SubtitleLine(listOf(SubtitleSpan(enText, enColor, enScale)), SubtitleLineRole.EN)
+
+        // 保留原样式时按该片 ASS 的真实顺序（如英上中下）展示；
+        // 若切为底部/全部 SRT 样式，SubtitleOverlayView 会自动规范为上中文、下英文
+        val lines = if (!isCrossFormat && sampledAssEnFirst) {
+            listOf(enLine, cnLine)
+        } else {
+            listOf(cnLine, enLine)
+        }
+
+        return listOf(
             SubtitleCue(
                 startMs = 0L,
                 endMs = Long.MAX_VALUE,
-                lines = listOf(
-                    SubtitleLine(listOf(SubtitleSpan(cnText, cnColor, cnScale)), SubtitleLineRole.CN),
-                    SubtitleLine(listOf(SubtitleSpan(enText, enColor, enScale)), SubtitleLineRole.EN)
-                ),
+                lines = lines,
                 alignTop = false,
                 isAss = true
             )
         )
-
-        if (settings.assOverrideMode != AssOverrideMode.OVERRIDE_ALL) {
-            val topText = when {
-                isSubOff -> I18n.t("顶部 ASS 注释预览（当前已关闭字幕，仅供参考）", "Top ASS Sign Preview (Subtitles Off)")
-                isCrossFormat -> I18n.t("顶部 ASS 注释预览（当前非ASS字幕，仅供参考）", "Top ASS Sign Preview (Not ASS · Reference)")
-                else -> I18n.t("顶部 ASS 注释 / 特效预览", "Top ASS Sign / Note Preview")
-            }
-            cues.add(
-                SubtitleCue(
-                    startMs = 0L,
-                    endMs = Long.MAX_VALUE,
-                    lines = listOf(
-                        SubtitleLine(listOf(SubtitleSpan(topText, topColor, topScale)), SubtitleLineRole.CN)
-                    ),
-                    alignTop = true,
-                    isAss = true
-                )
-            )
-        }
-        return cues
     }
 
     private fun buildSrtPreviewCues(crossFormatReason: SrtPreviewReason): List<SubtitleCue> {
