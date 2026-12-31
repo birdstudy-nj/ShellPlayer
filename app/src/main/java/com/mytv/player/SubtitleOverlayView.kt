@@ -100,9 +100,12 @@ class SubtitleOverlayView(context: Context) : View(context) {
         val topCues = activeCues.filter { it.alignTop }
 
         if (bottomCues.isNotEmpty()) {
-            val rows = buildMeasuredRows(bottomCues, maxLineWidth, effectiveBilingual, applyBilingualFilter = true)
+            val isAssBlock = bottomCues.any { it.isAss }
+            val biMode = if (isAssBlock) settings.assBilingualMode else settings.srtBilingualMode
+            val marginPct = if (isAssBlock) settings.assBottomMarginPercent else settings.srtBottomMarginPercent
+            val rows = buildMeasuredRows(bottomCues, maxLineWidth, effectiveBilingual, biMode, applyBilingualFilter = true)
             if (rows.isNotEmpty()) {
-                val marginPx = height * (settings.bottomMarginPercent / 100f)
+                val marginPx = height * (marginPct / 100f)
                 val totalHeight = rows.sumOf { it.lineHeight.toDouble() }.toFloat()
                 val startY = (height - marginPx - totalHeight).coerceAtLeast(height * 0.05f)
                 drawRows(canvas, rows, startY)
@@ -110,7 +113,9 @@ class SubtitleOverlayView(context: Context) : View(context) {
         }
 
         if (topCues.isNotEmpty()) {
-            val rows = buildMeasuredRows(topCues, maxLineWidth, effectiveBilingual, applyBilingualFilter = false)
+            val isAssBlock = topCues.any { it.isAss }
+            val biMode = if (isAssBlock) settings.assBilingualMode else settings.srtBilingualMode
+            val rows = buildMeasuredRows(topCues, maxLineWidth, effectiveBilingual, biMode, applyBilingualFilter = false)
             if (rows.isNotEmpty()) {
                 drawRows(canvas, rows, height * 0.06f)
             }
@@ -130,13 +135,17 @@ class SubtitleOverlayView(context: Context) : View(context) {
         cues: List<SubtitleCue>,
         maxWidth: Float,
         effectiveBilingual: Boolean,
+        bilingualMode: BilingualDisplayMode,
         applyBilingualFilter: Boolean
     ): List<MeasuredRow> {
         val result = mutableListOf<MeasuredRow>()
+        val primaryStyle = settings.cnStyle
+        val secondaryStyle = settings.enStyle.resolveWithPrimary(primaryStyle)
+
         for (cue in cues) {
             val preserveAss = shouldPreserveAss(cue)
             val linesToRender = if (applyBilingualFilter && effectiveBilingual) {
-                when (settings.bilingualMode) {
+                when (bilingualMode) {
                     BilingualDisplayMode.BOTH -> cue.lines
                     BilingualDisplayMode.CN_ONLY -> cue.lines.filter { it.role != SubtitleLineRole.EN }
                     BilingualDisplayMode.EN_ONLY -> cue.lines.filter { it.role != SubtitleLineRole.CN }
@@ -147,7 +156,7 @@ class SubtitleOverlayView(context: Context) : View(context) {
 
             for (line in linesToRender) {
                 val isEn = effectiveBilingual && line.role == SubtitleLineRole.EN
-                val langStyle = if (isEn) settings.enStyle else settings.cnStyle
+                val langStyle = if (isEn) secondaryStyle else primaryStyle
                 wrapLine(line, preserveAss, langStyle, isEn, maxWidth, result)
             }
         }
@@ -218,7 +227,8 @@ class SubtitleOverlayView(context: Context) : View(context) {
         val padH = height * 0.018f
         val padV = height * 0.010f
 
-        if (settings.bgMode > 0) {
+        // 仅对 SRT 样式或已切为 SRT 样式的 ASS 行应用文字背景框，保留 ASS 原样式时不额外加黑框
+        if (settings.bgMode > 0 && rows.any { !it.preserveAss }) {
             val maxRowW = rows.maxOf { it.totalWidth }
             val totalH = rows.sumOf { it.lineHeight.toDouble() }.toFloat()
             val left = (width - maxRowW) / 2f - padH
