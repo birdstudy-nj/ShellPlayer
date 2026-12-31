@@ -12,6 +12,18 @@ class PlayerSubtitleController(
     private val overlay: SubtitleOverlayView,
     private val host: Host
 ) {
+    enum class StylePreviewMode {
+        NONE,
+        ASS,
+        SRT
+    }
+
+    enum class ActiveSubtitleFormat {
+        NONE,
+        ASS,
+        SRT
+    }
+
     interface Host {
         fun isFinishing(): Boolean
         fun currentShortcut(): ShortcutItem
@@ -46,15 +58,83 @@ class PlayerSubtitleController(
     @Volatile private var staticCuesIsBilingual: Boolean = false
     @Volatile var liveSniffer: MkvLiveSubtitleSniffer? = null
 
+    // 从当前电影真实 ASS 轨道采样的底部主/次样式与顶部注释样式（供 ASS 实时预览借鉴）
+    @Volatile private var sampledAssCnColor: Int? = null
+    @Volatile private var sampledAssCnScale: Float = 1.0f
+    @Volatile private var sampledAssEnColor: Int? = null
+    @Volatile private var sampledAssEnScale: Float = 0.72f
+    @Volatile private var sampledAssTopColor: Int? = null
+    @Volatile private var sampledAssTopScale: Float = 0.85f
+    @Volatile private var hasSampledAssBottom: Boolean = false
+    @Volatile private var hasSampledAssTop: Boolean = false
+
     var delayMs: Long = 0L
         private set
     private var loadingNote: String = ""
     private val loadGen = AtomicInteger(0)
 
     init {
-        overlay.updateSettings(settings)
         overlay.refreshCustomFonts()
         resetForNewMedia()
+    }
+
+    private fun currentVideoKey(): String {
+        return try {
+            val path = host.currentFilePath()
+            if (path.isBlank()) "" else AppStore.videoKeyOf(host.currentShortcut(), path)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun resetSampledAssStyle() {
+        sampledAssCnColor = null
+        sampledAssCnScale = 1.0f
+        sampledAssEnColor = null
+        sampledAssEnScale = 0.72f
+        sampledAssTopColor = null
+        sampledAssTopScale = 0.85f
+        hasSampledAssBottom = false
+        hasSampledAssTop = false
+    }
+
+    private fun sampleAssStyleFromCues(cues: List<SubtitleCue>) {
+        if (cues.isEmpty()) return
+        if (hasSampledAssBottom && hasSampledAssTop && sampledAssEnColor != null) return
+        var scanned = 0
+        for (cue in cues) {
+            if (!cue.isAss) continue
+            if (++scanned > 240) break
+            if (cue.alignTop) {
+                if (!hasSampledAssTop) {
+                    val sp = cue.lines.asSequence()
+                        .flatMap { it.spans.asSequence() }
+                        .firstOrNull { it.text.isNotBlank() }
+                    if (sp != null) {
+                        sampledAssTopColor = sp.colorOverride ?: 0xFF80DEEA.toInt()
+                        sampledAssTopScale = sp.relativeScale.coerceIn(0.55f, 1.45f)
+                        hasSampledAssTop = true
+                    }
+                }
+            } else {
+                for (line in cue.lines) {
+                    val sp = line.spans.firstOrNull { it.text.isNotBlank() && it.colorOverride != null }
+                        ?: line.spans.firstOrNull { it.text.isNotBlank() }
+                        ?: continue
+                    if (line.role == SubtitleLineRole.EN) {
+                        if (sampledAssEnColor == null || sp.colorOverride != null) {
+                            sampledAssEnColor = sp.colorOverride ?: 0xFFFFE082.toInt()
+                            sampledAssEnScale = sp.relativeScale.coerceIn(0.50f, 1.30f)
+                        }
+                    } else if (!hasSampledAssBottom || (sampledAssCnColor == null && sp.colorOverride != null)) {
+                        sampledAssCnColor = sp.colorOverride ?: 0xFFFFFFFF.toInt()
+                        sampledAssCnScale = sp.relativeScale.coerceIn(0.65f, 1.45f)
+                        hasSampledAssBottom = true
+                    }
+                }
+            }
+            if (hasSampledAssBottom && hasSampledAssTop && sampledAssEnColor != null) break
+        }
     }
 
     fun refreshFonts() {
@@ -73,11 +153,24 @@ class PlayerSubtitleController(
         staticCues = emptyList()
         staticCuesIsBilingual = false
         liveSniffer = null
+        resetSampledAssStyle()
         delayMs = 0L
         loadingNote = ""
+
+        // 加载本影片独立保存的字幕设置（首次播放则沿用最新全局默认）
+        settings = AppStore.getSubtitleSettingsForVideo(context, currentVideoKey())
+        overlay.updateSettings(settings)
         overlay.updateCues(emptyList(), false)
         host.onSubtitleTrackButtonText(I18n.t("字幕选择", "Subtitles"))
         host.onSubtitleSyncButtonText(syncButtonLabel())
+        host.onSubtitleStyleContextChanged()
+    }
+
+    fun snapshotCurrentMovieSettings() {
+        val key = currentVideoKey()
+        if (key.isNotBlank()) {
+            AppStore.snapshotSubtitleSettingsIfAbsent(context, key, settings)
+        }
     }
 
     fun cancelPendingLoads() {
@@ -212,6 +305,7 @@ class PlayerSubtitleController(
 
         activeOption = option
         loadingNote = ""
+        resetSampledAssStyle()
         val gen = loadGen.incrementAndGet()
         host.onSubtitleTrackButtonText(trackButtonLabel())
         host.onSubtitleStyleContextChanged()
@@ -244,6 +338,9 @@ class PlayerSubtitleController(
                         if (loadGen.get() == gen) {
                             staticCues = cues
                             staticCuesIsBilingual = bilingual
+                            if (ext == "ass" || ext == "ssa") {
+                                sampleAssStyleFromCues(cues)
+                            }
                             uiHandler.post {
                                 if (loadGen.get() != gen) return@post
                                 loadingNote = ""
@@ -300,6 +397,9 @@ class PlayerSubtitleController(
                         if (loadGen.get() == gen) {
                             staticCues = cues
                             staticCuesIsBilingual = bilingual
+                            if (isCurrentSubtitleAss()) {
+                                sampleAssStyleFromCues(cues)
+                            }
                             uiHandler.post {
                                 if (loadGen.get() != gen) return@post
                                 loadingNote = ""
@@ -354,10 +454,33 @@ class PlayerSubtitleController(
         }
     }
 
+    fun activeSubtitleFormat(): ActiveSubtitleFormat {
+        return when (activeOption.kind) {
+            SubtitleSourceKind.OFF, SubtitleSourceKind.EMBEDDED_GRAPHIC_UNSUPPORTED -> ActiveSubtitleFormat.NONE
+            else -> if (isCurrentSubtitleAss()) ActiveSubtitleFormat.ASS else ActiveSubtitleFormat.SRT
+        }
+    }
+
     fun updateSettings(updated: SubtitleSettings) {
         settings = updated
         overlay.updateSettings(updated)
-        AppStore.saveSubtitleSettings(context, updated)
+        AppStore.saveSubtitleSettingsForVideo(context, currentVideoKey(), updated, updateGlobal = true)
+    }
+
+    fun resetAssDefaults() {
+        updateSettings(settings.resetAssDefaults())
+    }
+
+    fun resetSrtPrimaryDefaults() {
+        SubtitleFontManager.resetCnSelection(context)
+        updateSettings(settings.resetSrtPrimaryDefaults())
+        refreshFonts()
+    }
+
+    fun resetSrtSecondaryDefaults() {
+        SubtitleFontManager.resetEnSelection(context)
+        updateSettings(settings.resetSrtSecondaryDefaults())
+        refreshFonts()
     }
 
     fun restoreDelayMs(savedDelayMs: Long) {
@@ -419,12 +542,14 @@ class PlayerSubtitleController(
         }
     }
 
-    fun renderNow(allowPreview: Boolean, focusingAssScale: Boolean) {
-        if (activeOption.kind == SubtitleSourceKind.OFF) {
-            if (allowPreview) {
-                overlay.updateCues(buildPreviewCues(focusingAssScale), isBilingualTrack = true)
-            } else {
-                overlay.updateCues(emptyList(), isBilingualTrack = false)
+    fun renderNow(previewMode: StylePreviewMode = StylePreviewMode.NONE) {
+        val fmt = activeSubtitleFormat()
+
+        if (fmt == ActiveSubtitleFormat.NONE) {
+            when (previewMode) {
+                StylePreviewMode.ASS -> overlay.updateCues(buildAssPreviewCues(isCrossFormat = true, isSubOff = true), isBilingualTrack = true)
+                StylePreviewMode.SRT -> overlay.updateCues(buildSrtPreviewCues(crossFormatReason = SrtPreviewReason.SUB_OFF), isBilingualTrack = true)
+                StylePreviewMode.NONE -> overlay.updateCues(emptyList(), isBilingualTrack = false)
             }
             return
         }
@@ -446,45 +571,90 @@ class PlayerSubtitleController(
             else -> emptyList()
         }
 
-        if (active.isEmpty() && allowPreview) {
-            overlay.updateCues(buildPreviewCues(focusingAssScale), isBilingualTrack = true)
-        } else {
-            overlay.updateCues(active, isBilingualTrack = isBilingual)
+        // 流式内嵌 ASS 字幕随播随采样真实配色与比例
+        if (fmt == ActiveSubtitleFormat.ASS && active.isNotEmpty()) {
+            sampleAssStyleFromCues(active)
+        }
+
+        when (previewMode) {
+            StylePreviewMode.NONE -> {
+                overlay.updateCues(active, isBilingualTrack = isBilingual)
+            }
+            StylePreviewMode.ASS -> {
+                if (fmt == ActiveSubtitleFormat.ASS) {
+                    if (active.isNotEmpty()) {
+                        overlay.updateCues(active, isBilingualTrack = isBilingual)
+                    } else {
+                        overlay.updateCues(buildAssPreviewCues(isCrossFormat = false, isSubOff = false), isBilingualTrack = true)
+                    }
+                } else {
+                    // 当前正在播 SRT 时打开 ASS 样式：强制展示 ASS 预览并明确提示仅供参考
+                    overlay.updateCues(buildAssPreviewCues(isCrossFormat = true, isSubOff = false), isBilingualTrack = true)
+                }
+            }
+            StylePreviewMode.SRT -> {
+                if (fmt == ActiveSubtitleFormat.ASS && settings.assOverrideMode == AssOverrideMode.PRESERVE_ALL) {
+                    // 当前是 ASS 保留原样式，改 SRT 样式不会作用于当前画面：强制展示 SRT 参考预览
+                    overlay.updateCues(buildSrtPreviewCues(crossFormatReason = SrtPreviewReason.ASS_ORIGINAL), isBilingualTrack = true)
+                } else if (active.isNotEmpty()) {
+                    overlay.updateCues(active, isBilingualTrack = isBilingual)
+                } else {
+                    overlay.updateCues(buildSrtPreviewCues(crossFormatReason = SrtPreviewReason.NORMAL), isBilingualTrack = true)
+                }
+            }
         }
     }
 
-    private fun buildPreviewCues(focusingAssScale: Boolean): List<SubtitleCue> {
-        val previewAsAss = isCurrentSubtitleAss() || focusingAssScale
-        val cues = mutableListOf<SubtitleCue>()
-        cues.add(
+    private enum class SrtPreviewReason {
+        NORMAL,
+        ASS_ORIGINAL,
+        SUB_OFF
+    }
+
+    private fun buildAssPreviewCues(isCrossFormat: Boolean, isSubOff: Boolean): List<SubtitleCue> {
+        val cnColor = if (!isCrossFormat && hasSampledAssBottom) sampledAssCnColor ?: 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt()
+        val cnScale = if (!isCrossFormat && hasSampledAssBottom) sampledAssCnScale else 1.0f
+        val enColor = if (!isCrossFormat && sampledAssEnColor != null) sampledAssEnColor else 0xFFFFE082.toInt()
+        val enScale = if (!isCrossFormat && sampledAssEnColor != null) sampledAssEnScale else 0.72f
+        val topColor = if (!isCrossFormat && hasSampledAssTop) sampledAssTopColor ?: 0xFF80DEEA.toInt() else 0xFF80DEEA.toInt()
+        val topScale = if (!isCrossFormat && hasSampledAssTop) sampledAssTopScale else 0.85f
+
+        val cnText = when {
+            isSubOff -> I18n.t("♪ ASS 样式预览（当前已关闭字幕，仅供参考）", "♪ ASS Preview (Subtitles Off · Reference Only)")
+            isCrossFormat -> I18n.t("♪ ASS 样式预览（当前非ASS字幕，仅供参考）", "♪ ASS Preview (Not an ASS Track · Reference Only)")
+            else -> I18n.t("♪ ASS 实时字幕预览（当前 ASS 样式）", "♪ ASS Live Preview (Current ASS Style)")
+        }
+        val enText = when {
+            isSubOff -> "ASS Preview Only · Subtitles Off"
+            isCrossFormat -> "ASS Preview Only · Current Track Is Not ASS"
+            else -> "Real-time ASS Bilingual Subtitle Preview"
+        }
+
+        val cues = mutableListOf(
             SubtitleCue(
                 startMs = 0L,
                 endMs = Long.MAX_VALUE,
                 lines = listOf(
-                    SubtitleLine(
-                        listOf(SubtitleSpan(I18n.t("♪ 实时字幕预览（中文样式）", "♪ Real-time Chinese Preview"), null, 1.0f)),
-                        SubtitleLineRole.CN
-                    ),
-                    SubtitleLine(
-                        listOf(SubtitleSpan("Real-time Bilingual Subtitle Preview", 0xFFFFE082.toInt(), 0.72f)),
-                        SubtitleLineRole.EN
-                    )
+                    SubtitleLine(listOf(SubtitleSpan(cnText, cnColor, cnScale)), SubtitleLineRole.CN),
+                    SubtitleLine(listOf(SubtitleSpan(enText, enColor, enScale)), SubtitleLineRole.EN)
                 ),
                 alignTop = false,
-                isAss = previewAsAss
+                isAss = true
             )
         )
 
-        if (focusingAssScale && settings.assOverrideMode == AssOverrideMode.OVERRIDE_BOTTOM) {
+        if (settings.assOverrideMode != AssOverrideMode.OVERRIDE_ALL) {
+            val topText = when {
+                isSubOff -> I18n.t("顶部 ASS 注释预览（当前已关闭字幕，仅供参考）", "Top ASS Sign Preview (Subtitles Off)")
+                isCrossFormat -> I18n.t("顶部 ASS 注释预览（当前非ASS字幕，仅供参考）", "Top ASS Sign Preview (Not ASS · Reference)")
+                else -> I18n.t("顶部 ASS 注释 / 特效预览", "Top ASS Sign / Note Preview")
+            }
             cues.add(
                 SubtitleCue(
                     startMs = 0L,
                     endMs = Long.MAX_VALUE,
                     lines = listOf(
-                        SubtitleLine(
-                            listOf(SubtitleSpan(I18n.t("顶部 ASS 注释 / 特效预览", "Top ASS Sign / Note Preview"), 0xFF80DEEA.toInt(), 0.85f)),
-                            SubtitleLineRole.CN
-                        )
+                        SubtitleLine(listOf(SubtitleSpan(topText, topColor, topScale)), SubtitleLineRole.CN)
                     ),
                     alignTop = true,
                     isAss = true
@@ -492,6 +662,38 @@ class PlayerSubtitleController(
             )
         }
         return cues
+    }
+
+    private fun buildSrtPreviewCues(crossFormatReason: SrtPreviewReason): List<SubtitleCue> {
+        val cnText = when (crossFormatReason) {
+            SrtPreviewReason.NORMAL -> I18n.t("♪ 实时字幕预览（主字幕样式）", "♪ Real-time Primary Subtitle Preview")
+            SrtPreviewReason.ASS_ORIGINAL -> I18n.t(
+                "♪ SRT 样式预览（当前为ASS原样式，仅供参考）",
+                "♪ SRT Preview (Current ASS Original · Reference Only)"
+            )
+            SrtPreviewReason.SUB_OFF -> I18n.t(
+                "♪ SRT 样式预览（当前已关闭字幕，仅供参考）",
+                "♪ SRT Preview (Subtitles Off · Reference Only)"
+            )
+        }
+        val enText = when (crossFormatReason) {
+            SrtPreviewReason.NORMAL -> "Real-time Secondary Subtitle Preview"
+            SrtPreviewReason.ASS_ORIGINAL -> "SRT Preview Only · Switch ASS Mode to SRT to Apply"
+            SrtPreviewReason.SUB_OFF -> "SRT Preview Only · Subtitles Off"
+        }
+
+        return listOf(
+            SubtitleCue(
+                startMs = 0L,
+                endMs = Long.MAX_VALUE,
+                lines = listOf(
+                    SubtitleLine(listOf(SubtitleSpan(cnText, null, 1.0f)), SubtitleLineRole.CN),
+                    SubtitleLine(listOf(SubtitleSpan(enText, null, 1.0f)), SubtitleLineRole.EN)
+                ),
+                alignTop = false,
+                isAss = false
+            )
+        )
     }
 
     private fun queryStaticCues(cues: List<SubtitleCue>, timeMs: Long): List<SubtitleCue> {
