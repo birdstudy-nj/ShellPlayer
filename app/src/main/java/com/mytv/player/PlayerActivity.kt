@@ -2418,7 +2418,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         PlaybackDebugRecorder.stopWebServer()
-        SubtitleFontManager.stopUploadServer()
         releaseAll(saveProgress = true)
     }
 }
