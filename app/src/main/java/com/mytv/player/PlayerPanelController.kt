@@ -26,17 +26,17 @@ class PlayerPanelController(
         NONE,
         SUB_TRACK,
         SUB_SYNC,
-        SUB_STYLE,
+        SUB_STYLE_ASS,
+        SUB_STYLE_SRT,
         AUDIO,
         RATIO,
         DEBUG,
         EPISODE
     }
 
-    private enum class StyleGroup {
-        GENERAL,
-        CN,
-        EN
+    private enum class SrtTab {
+        PRIMARY,
+        SECONDARY
     }
 
     private enum class RowIcon {
@@ -95,6 +95,13 @@ class PlayerPanelController(
         fun showAlert(message: String, durationMs: Long = 2_000L)
     }
 
+    private companion object {
+        val SECONDARY_SCALES = listOf(
+            SubtitleLangStyle.FOLLOW_PRIMARY,
+            60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200
+        )
+    }
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private val iconArrowLeftBlue: Drawable = UiKit.createArrowLeftIcon(context, 12, UiKit.ACCENT_BLUE)
     private val iconArrowRightBlue: Drawable = UiKit.createArrowRightIcon(context, 12, UiKit.ACCENT_BLUE)
@@ -106,6 +113,11 @@ class PlayerPanelController(
 
     private lateinit var card: LinearLayout
     private lateinit var titleView: TextView
+    private lateinit var srtTabBar: LinearLayout
+    private lateinit var srtPrimaryTab: LinearLayout
+    private lateinit var srtSecondaryTab: LinearLayout
+    private lateinit var srtPrimaryTabText: TextView
+    private lateinit var srtSecondaryTabText: TextView
     private lateinit var subTitleView: TextView
     private lateinit var scrollView: MaxHeightScrollView
     private lateinit var contentBox: LinearLayout
@@ -113,7 +125,8 @@ class PlayerPanelController(
 
     var activeMode: Mode = Mode.NONE
         private set
-    private var activeStyleGroup: StyleGroup = StyleGroup.GENERAL
+    private var activeSrtTab: SrtTab = SrtTab.PRIMARY
+    // selectedIndex == -1 表示焦点位于 SRT 面板顶部的「主字幕/次字幕」标签栏
     private var selectedIndex: Int = 0
     private val rows = mutableListOf<LinearLayout>()
     private val styleRowHolders = mutableListOf<StyleRowHolder>()
@@ -134,7 +147,7 @@ class PlayerPanelController(
 
     val isOpen: Boolean get() = activeMode != Mode.NONE
     val isSyncOpen: Boolean get() = activeMode == Mode.SUB_SYNC
-    val isStyleOpen: Boolean get() = activeMode == Mode.SUB_STYLE
+    val isStyleOpen: Boolean get() = activeMode == Mode.SUB_STYLE_ASS || activeMode == Mode.SUB_STYLE_SRT
     val isDebugOpen: Boolean get() = activeMode == Mode.DEBUG
     val isTrackOpen: Boolean get() = activeMode == Mode.SUB_TRACK
     val isAudioOpen: Boolean get() = activeMode == Mode.AUDIO
@@ -145,7 +158,7 @@ class PlayerPanelController(
 
     private fun setupCard(rootLayout: FrameLayout) {
         val screenH = context.resources.displayMetrics.heightPixels
-        val maxListHeight = (screenH * 0.64f).toInt().coerceAtLeast(UiKit.dp(context, 240))
+        val maxListHeight = (screenH * 0.62f).toInt().coerceAtLeast(UiKit.dp(context, 230))
 
         card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -173,6 +186,59 @@ class PlayerPanelController(
             setPadding(0, 0, 0, UiKit.dp(context, 6))
         }
         card.addView(titleView)
+
+        // SRT 面板顶部「主字幕(中文) / 次字幕(英文)」分段标签栏
+        srtTabBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(UiKit.dp(context, 4), UiKit.dp(context, 4), UiKit.dp(context, 4), UiKit.dp(context, 4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(context, 8) }
+            visibility = View.GONE
+        }
+
+        fun createSrtTabView(tab: SrtTab, label: String, leftMarginDp: Int): Pair<LinearLayout, TextView> {
+            val tv = TextView(context).apply {
+                text = label
+                textSize = 13f
+                isSingleLine = true
+                gravity = Gravity.CENTER
+            }
+            val box = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(UiKit.dp(context, 8), UiKit.dp(context, 7), UiKit.dp(context, 8), UiKit.dp(context, 7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (leftMarginDp > 0) leftMargin = UiKit.dp(context, leftMarginDp)
+                }
+                addView(tv)
+                setOnClickListener {
+                    if (activeSrtTab != tab) {
+                        activeSrtTab = tab
+                        selectedIndex = -1
+                        rebuild()
+                        host.onRenderSubtitles()
+                    } else {
+                        selectedIndex = -1
+                        updateHighlight()
+                    }
+                }
+            }
+            return box to tv
+        }
+
+        val (pBox, pTv) = createSrtTabView(SrtTab.PRIMARY, I18n.t("主字幕(中文)", "Primary (CN)"), 0)
+        val (sBox, sTv) = createSrtTabView(SrtTab.SECONDARY, I18n.t("次字幕(英文)", "Secondary (EN)"), 6)
+        srtPrimaryTab = pBox
+        srtPrimaryTabText = pTv
+        srtSecondaryTab = sBox
+        srtSecondaryTabText = sTv
+        srtTabBar.addView(srtPrimaryTab)
+        srtTabBar.addView(srtSecondaryTab)
+        card.addView(srtTabBar)
 
         subTitleView = TextView(context).apply {
             textSize = 12f
@@ -207,11 +273,12 @@ class PlayerPanelController(
         rootLayout.addView(card)
     }
 
-    fun isFocusingAssScale(): Boolean {
-        return activeMode == Mode.SUB_STYLE &&
-            activeStyleGroup == StyleGroup.GENERAL &&
-            selectedIndex == 5 &&
-            host.subtitles().settings.assOverrideMode != AssOverrideMode.OVERRIDE_ALL
+    fun activeStylePreviewMode(): PlayerSubtitleController.StylePreviewMode {
+        return when (activeMode) {
+            Mode.SUB_STYLE_ASS -> PlayerSubtitleController.StylePreviewMode.ASS
+            Mode.SUB_STYLE_SRT -> PlayerSubtitleController.StylePreviewMode.SRT
+            else -> PlayerSubtitleController.StylePreviewMode.NONE
+        }
     }
 
     fun open(mode: Mode) {
@@ -222,8 +289,10 @@ class PlayerPanelController(
         }
 
         activeMode = mode
-        if (mode == Mode.SUB_STYLE || mode == Mode.DEBUG) {
-            selectedIndex = 0
+        when (mode) {
+            Mode.SUB_STYLE_ASS, Mode.DEBUG -> selectedIndex = 0
+            Mode.SUB_STYLE_SRT -> selectedIndex = -1
+            else -> Unit
         }
         if (mode == Mode.DEBUG) {
             debugAccessUrl = PlaybackDebugRecorder.startWebServer()
@@ -239,7 +308,7 @@ class PlayerPanelController(
                 (screenW * 0.25f).toInt().coerceIn(UiKit.dp(context, 250), UiKit.dp(context, 350))
             Mode.DEBUG ->
                 (screenW * 0.34f).toInt().coerceIn(UiKit.dp(context, 320), UiKit.dp(context, 420))
-            Mode.SUB_STYLE ->
+            Mode.SUB_STYLE_ASS, Mode.SUB_STYLE_SRT ->
                 (screenW * 0.36f).toInt().coerceIn(UiKit.dp(context, 350), UiKit.dp(context, 480))
             else ->
                 (screenW * 0.36f).toInt().coerceIn(UiKit.dp(context, 340), UiKit.dp(context, 500))
@@ -300,29 +369,41 @@ class PlayerPanelController(
         syncRightBtn = null
         syncCenterBtn = null
         syncCenterTextView = null
+        srtTabBar.visibility = View.GONE
         subTitleView.visibility = View.GONE
         footerView.visibility = View.VISIBLE
 
         when (activeMode) {
             Mode.SUB_TRACK -> buildSubtitleTrackPanel()
             Mode.SUB_SYNC -> buildSubtitleSyncPanel()
-            Mode.SUB_STYLE -> buildSubtitleStylePanel()
+            Mode.SUB_STYLE_ASS -> buildAssStylePanel()
+            Mode.SUB_STYLE_SRT -> buildSrtStylePanel()
             Mode.AUDIO -> buildAudioPanel()
             Mode.RATIO -> buildRatioPanel()
             Mode.DEBUG -> buildDebugPanel()
             Mode.EPISODE -> buildEpisodePanel()
             Mode.NONE -> Unit
         }
-        if (rows.isNotEmpty()) {
+        if (activeMode == Mode.SUB_STYLE_SRT) {
+            selectedIndex = selectedIndex.coerceIn(-1, rows.lastIndex)
+            updateHighlight()
+        } else if (rows.isNotEmpty()) {
             selectedIndex = selectedIndex.coerceIn(0, rows.lastIndex)
             updateHighlight()
         }
     }
 
     fun refreshStyleContext() {
-        if (activeMode == Mode.SUB_STYLE) {
-            updateStylePanelSubtitleTip()
-            refreshStyleRowValues()
+        when (activeMode) {
+            Mode.SUB_STYLE_ASS -> {
+                updateAssStyleTip()
+                refreshAssStyleValues()
+            }
+            Mode.SUB_STYLE_SRT -> {
+                updateSrtStyleTip()
+                refreshSrtStyleValues()
+            }
+            else -> Unit
         }
     }
 
@@ -379,7 +460,7 @@ class PlayerPanelController(
                 }
                 true
             }
-            Mode.SUB_STYLE -> {
+            Mode.SUB_STYLE_ASS -> {
                 when (keyCode) {
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         if (rows.isNotEmpty()) {
@@ -395,10 +476,46 @@ class PlayerPanelController(
                             host.onRenderSubtitles()
                         }
                     }
-                    KeyEvent.KEYCODE_DPAD_LEFT -> adjustStyleRow(selectedIndex, -1, fromConfirm = false)
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> adjustStyleRow(selectedIndex, +1, fromConfirm = false)
+                    KeyEvent.KEYCODE_DPAD_LEFT -> adjustAssStyleRow(selectedIndex, -1, fromConfirm = false)
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> adjustAssStyleRow(selectedIndex, +1, fromConfirm = false)
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER ->
-                        adjustStyleRow(selectedIndex, +1, fromConfirm = true)
+                        adjustAssStyleRow(selectedIndex, +1, fromConfirm = true)
+                }
+                true
+            }
+            Mode.SUB_STYLE_SRT -> {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        selectedIndex = if (selectedIndex <= -1) rows.lastIndex else selectedIndex - 1
+                        updateHighlight()
+                        host.onRenderSubtitles()
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        selectedIndex = if (selectedIndex >= rows.lastIndex) -1 else selectedIndex + 1
+                        updateHighlight()
+                        host.onRenderSubtitles()
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (selectedIndex == -1) {
+                            toggleSrtTab()
+                        } else {
+                            adjustSrtStyleRow(selectedIndex, -1, fromConfirm = false)
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (selectedIndex == -1) {
+                            toggleSrtTab()
+                        } else {
+                            adjustSrtStyleRow(selectedIndex, +1, fromConfirm = false)
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        if (selectedIndex == -1) {
+                            toggleSrtTab()
+                        } else {
+                            adjustSrtStyleRow(selectedIndex, +1, fromConfirm = true)
+                        }
+                    }
                 }
                 true
             }
@@ -866,222 +983,353 @@ class PlayerPanelController(
         syncStatusTextView?.text = subs.formatSyncLabel(subs.delayMs)
     }
 
-    private fun buildSubtitleStylePanel() {
-        titleView.text = I18n.t("字幕样式", "Subtitle Style")
-        updateStylePanelSubtitleTip()
+    // ==================== 共用样式行构建 ====================
 
+    private fun createStyleOptionRow(
+        idx: Int,
+        label: String,
+        onClickRow: (Int) -> Unit
+    ): StyleRowHolder {
         val arrowPx = UiKit.dp(context, 10)
         val swatchPx = UiKit.dp(context, 15)
-        val labels = when (activeStyleGroup) {
-            StyleGroup.GENERAL -> listOf(
-                I18n.t("样式分组", "Group"),
-                I18n.t("双语显示", "Bilingual"),
-                I18n.t("垂直位置", "Position"),
-                I18n.t("文字背景", "Background"),
-                I18n.t("ASS 样式", "ASS Mode"),
-                I18n.t("ASS 放大比率", "ASS Scale"),
-                I18n.t("恢复默认样式", "Reset Defaults")
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                UiKit.dp(context, 12),
+                UiKit.dp(context, 8),
+                UiKit.dp(context, 12),
+                UiKit.dp(context, 8)
             )
-            StyleGroup.CN, StyleGroup.EN -> listOf(
-                I18n.t("样式分组", "Group"),
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(context, 5) }
+            setOnClickListener {
+                selectedIndex = idx
+                updateHighlight()
+                onClickRow(idx)
+            }
+        }
+        val labelTv = TextView(context).apply {
+            text = label
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        row.addView(labelTv)
+
+        val valBox = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val swatchView = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(swatchPx, swatchPx).apply {
+                rightMargin = UiKit.dp(context, 7)
+            }
+            visibility = View.GONE
+        }
+        val leftIv = ImageView(context).apply {
+            setImageDrawable(iconArrowLeftBlue)
+            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                rightMargin = UiKit.dp(context, 6)
+            }
+        }
+        val valTv = TextView(context).apply {
+            textSize = 14f
+            isSingleLine = true
+            maxWidth = UiKit.dp(context, 165)
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(UiKit.ACCENT_BLUE)
+        }
+        val rightIv = ImageView(context).apply {
+            setImageDrawable(iconArrowRightBlue)
+            layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
+                leftMargin = UiKit.dp(context, 6)
+            }
+        }
+        valBox.addView(swatchView)
+        valBox.addView(leftIv)
+        valBox.addView(valTv)
+        valBox.addView(rightIv)
+        row.addView(valBox)
+
+        return StyleRowHolder(row, labelTv, swatchView, leftIv, valTv, rightIv)
+    }
+
+    // ==================== ASS 独立样式面板 ====================
+
+    private fun buildAssStylePanel() {
+        titleView.text = I18n.t("ASS 样式", "ASS Style")
+        updateAssStyleTip()
+
+        val labels = listOf(
+            I18n.t("垂直位置", "Position"),
+            I18n.t("ASS 放大比率", "ASS Scale"),
+            I18n.t("ASS 样式", "ASS Mode"),
+            I18n.t("双语显示", "Bilingual"),
+            I18n.t("恢复默认样式", "Reset Defaults")
+        )
+
+        labels.forEachIndexed { idx, label ->
+            val holder = createStyleOptionRow(idx, label) { clickedIdx ->
+                adjustAssStyleRow(clickedIdx, +1, fromConfirm = true)
+            }
+            rows.add(holder.row)
+            styleRowHolders.add(holder)
+            contentBox.addView(holder.row)
+        }
+        refreshAssStyleValues()
+        footerView.text = I18n.t(
+            "上下选择 · 左右调节 · 实时生效并按影片记住",
+            "Up/Down select · L/R adjust · Live & saved per movie"
+        )
+    }
+
+    private fun updateAssStyleTip() {
+        val subs = host.subtitles()
+        val fmt = subs.activeSubtitleFormat()
+        subTitleView.visibility = View.VISIBLE
+        when (fmt) {
+            PlayerSubtitleController.ActiveSubtitleFormat.ASS -> {
+                when (subs.settings.assOverrideMode) {
+                    AssOverrideMode.PRESERVE_ALL -> {
+                        subTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                        subTitleView.text = I18n.t(
+                            "当前为 ASS 字幕（保留原样式）：按脚本原色彩与比例渲染，可调节位置、缩放与双语。",
+                            "ASS (Original): keeps original colors & proportions; adjust position, scale & bilingual."
+                        )
+                    }
+                    AssOverrideMode.OVERRIDE_BOTTOM -> {
+                        subTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                        subTitleView.text = I18n.t(
+                            "当前为 ASS 字幕（底部SRT样式）：底部对白套用 SRT 字体配色，顶部注释保留原样式。",
+                            "ASS (Bottom SRT): bottom dialogue uses SRT style; top signs keep original ASS style."
+                        )
+                    }
+                    AssOverrideMode.OVERRIDE_ALL -> {
+                        subTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                        subTitleView.text = I18n.t(
+                            "当前为 ASS 字幕（全部SRT样式）：所有对白均套用 SRT 样式，位置与双语仍由本页控制。",
+                            "ASS (All SRT): all lines use SRT font/color; position & bilingual stay here."
+                        )
+                    }
+                }
+            }
+            PlayerSubtitleController.ActiveSubtitleFormat.SRT -> {
+                subTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                subTitleView.text = I18n.t(
+                    "当前不是 ASS 字幕，预览仅供参考；参数仍可预先修改并自动保存。",
+                    "Current track is not ASS (preview for reference only); settings can still be edited & saved."
+                )
+            }
+            PlayerSubtitleController.ActiveSubtitleFormat.NONE -> {
+                subTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                subTitleView.text = I18n.t(
+                    "当前已关闭字幕，预览仅供参考；参数仍可修改并自动保存。",
+                    "Subtitles are off (preview for reference only); settings can still be edited & saved."
+                )
+            }
+        }
+    }
+
+    private fun refreshAssStyleValues() {
+        val s = host.subtitles().settings
+        val values = listOf(
+            I18n.t("距底 ${s.assBottomMarginPercent}%", "Bottom ${s.assBottomMarginPercent}%"),
+            "${s.assScalePercent}%",
+            s.assOverrideMode.label,
+            s.assBilingualMode.label,
+            I18n.t("按确定重置", "Press OK")
+        )
+        styleRowHolders.forEachIndexed { i, holder ->
+            val isResetRow = i == 4
+            holder.valueView.text = values.getOrElse(i) { "" }
+            holder.row.alpha = 1.0f
+            holder.labelView.setTextColor(UiKit.TEXT_PRIMARY)
+            holder.valueView.setTextColor(if (isResetRow) UiKit.ACCENT_ORANGE else UiKit.ACCENT_BLUE)
+            val arrowVis = if (isResetRow) View.INVISIBLE else View.VISIBLE
+            holder.leftArrow.visibility = arrowVis
+            holder.rightArrow.visibility = arrowVis
+            holder.colorSwatch.visibility = View.GONE
+        }
+    }
+
+    private fun adjustAssStyleRow(rowIdx: Int, delta: Int, fromConfirm: Boolean) {
+        val subs = host.subtitles()
+        val s = subs.settings
+        when (rowIdx) {
+            0 -> subs.updateSettings(
+                s.copy(assBottomMarginPercent = (s.assBottomMarginPercent + delta * 2).coerceIn(2, 45))
+            )
+            1 -> subs.updateSettings(
+                s.copy(assScalePercent = (s.assScalePercent + delta * 10).coerceIn(60, 200))
+            )
+            2 -> {
+                val all = AssOverrideMode.values()
+                val next = all[(s.assOverrideMode.ordinal + delta + all.size) % all.size]
+                subs.updateSettings(s.copy(assOverrideMode = next))
+            }
+            3 -> {
+                val all = BilingualDisplayMode.values()
+                val next = all[(s.assBilingualMode.ordinal + delta + all.size) % all.size]
+                subs.updateSettings(s.copy(assBilingualMode = next))
+            }
+            4 -> {
+                if (fromConfirm) {
+                    subs.resetAssDefaults()
+                    host.showAlert(I18n.t("已恢复 ASS 默认样式", "ASS style reset to defaults"), 2_000L)
+                } else {
+                    return
+                }
+            }
+        }
+        refreshAssStyleValues()
+        updateAssStyleTip()
+        host.onRenderSubtitles()
+    }
+
+    // ==================== SRT 独立样式面板（主字幕/次字幕顶部标签） ====================
+
+    private fun toggleSrtTab() {
+        activeSrtTab = if (activeSrtTab == SrtTab.PRIMARY) SrtTab.SECONDARY else SrtTab.PRIMARY
+        selectedIndex = -1
+        rebuild()
+        host.onRenderSubtitles()
+    }
+
+    private fun buildSrtStylePanel() {
+        titleView.text = I18n.t("SRT 样式", "SRT Style")
+        srtTabBar.visibility = View.VISIBLE
+        updateSrtStyleTip()
+
+        val labels = when (activeSrtTab) {
+            SrtTab.PRIMARY -> listOf(
                 I18n.t("字体选择", "Font"),
                 I18n.t("文字大小", "Font Size"),
                 I18n.t("字重粗细", "Weight"),
                 I18n.t("文字颜色", "Color"),
                 I18n.t("文字深浅", "Brightness"),
                 I18n.t("边框粗细", "Border"),
-                I18n.t("边框深浅", "Border Depth")
+                I18n.t("边框深浅", "Border Depth"),
+                I18n.t("文字背景", "Background"),
+                I18n.t("垂直位置", "Position"),
+                I18n.t("双语显示", "Bilingual"),
+                I18n.t("恢复默认样式", "Reset Defaults")
+            )
+            SrtTab.SECONDARY -> listOf(
+                I18n.t("字体选择", "Font"),
+                I18n.t("文字大小", "Font Size"),
+                I18n.t("字重粗细", "Weight"),
+                I18n.t("文字颜色", "Color"),
+                I18n.t("文字深浅", "Brightness"),
+                I18n.t("边框粗细", "Border"),
+                I18n.t("边框深浅", "Border Depth"),
+                I18n.t("恢复默认样式", "Reset Defaults")
             )
         }
 
         labels.forEachIndexed { idx, label ->
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(
-                    UiKit.dp(context, 12),
-                    UiKit.dp(context, 8),
-                    UiKit.dp(context, 12),
-                    UiKit.dp(context, 8)
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = UiKit.dp(context, 5) }
-                setOnClickListener {
-                    selectedIndex = idx
-                    updateHighlight()
-                    adjustStyleRow(idx, +1, fromConfirm = true)
-                }
+            val holder = createStyleOptionRow(idx, label) { clickedIdx ->
+                adjustSrtStyleRow(clickedIdx, +1, fromConfirm = true)
             }
-            val labelTv = TextView(context).apply {
-                text = label
-                textSize = 14f
-                setTextColor(UiKit.TEXT_PRIMARY)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            row.addView(labelTv)
-
-            val valBox = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val swatchView = View(context).apply {
-                layoutParams = LinearLayout.LayoutParams(swatchPx, swatchPx).apply {
-                    rightMargin = UiKit.dp(context, 7)
-                }
-                visibility = View.GONE
-            }
-            val leftIv = ImageView(context).apply {
-                setImageDrawable(iconArrowLeftBlue)
-                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                    rightMargin = UiKit.dp(context, 6)
-                }
-            }
-            val valTv = TextView(context).apply {
-                textSize = 14f
-                isSingleLine = true
-                maxWidth = UiKit.dp(context, 165)
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(UiKit.ACCENT_BLUE)
-            }
-            val rightIv = ImageView(context).apply {
-                setImageDrawable(iconArrowRightBlue)
-                layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                    leftMargin = UiKit.dp(context, 6)
-                }
-            }
-            valBox.addView(swatchView)
-            valBox.addView(leftIv)
-            valBox.addView(valTv)
-            valBox.addView(rightIv)
-            row.addView(valBox)
-
-            rows.add(row)
-            styleRowHolders.add(StyleRowHolder(row, labelTv, swatchView, leftIv, valTv, rightIv))
-            contentBox.addView(row)
+            rows.add(holder.row)
+            styleRowHolders.add(holder)
+            contentBox.addView(holder.row)
         }
-        refreshStyleRowValues()
+        refreshSrtStyleValues()
         footerView.text = I18n.t(
-            "第1行左右切分组(通用/中文/英文) · 实时生效全局保存",
-            "Row 1 L/R switches Group · Live preview & auto-saved"
+            "顶部标签左右切主/次字幕 · 下键调参数 · 按影片记住",
+            "Top tabs L/R switch Primary/Secondary · Down to edit"
         )
     }
 
-    private fun currentEditingLangStyle(): SubtitleLangStyle {
-        val s = host.subtitles().settings
-        return if (activeStyleGroup == StyleGroup.EN) s.enStyle else s.cnStyle
-    }
-
-    private fun isStyleRowDisabled(rowIdx: Int): Boolean {
-        if (rowIdx == 0) return false
+    private fun updateSrtStyleTip() {
         val subs = host.subtitles()
-        return when (activeStyleGroup) {
-            StyleGroup.GENERAL -> {
-                rowIdx == 5 && subs.settings.assOverrideMode == AssOverrideMode.OVERRIDE_ALL
-            }
-            StyleGroup.CN, StyleGroup.EN -> {
-                val assPreserveAll = subs.isCurrentSubtitleAss() &&
-                    subs.settings.assOverrideMode == AssOverrideMode.PRESERVE_ALL
-                when (rowIdx) {
-                    2, 4, 5 -> assPreserveAll
-                    7 -> currentEditingLangStyle().strokeMode == 0
-                    else -> false
-                }
-            }
-        }
-    }
-
-    private fun updateStylePanelSubtitleTip() {
-        val subs = host.subtitles()
+        val fmt = subs.activeSubtitleFormat()
         subTitleView.visibility = View.VISIBLE
-        if (subs.isCurrentSubtitleAss()) {
-            when (subs.settings.assOverrideMode) {
-                AssOverrideMode.PRESERVE_ALL -> {
-                    subTitleView.setTextColor(UiKit.ACCENT_ORANGE)
-                    subTitleView.text = I18n.t(
-                        "当前为 ASS 字幕（保留全部）：字号与颜色由脚本控制，可在通用里调「ASS 放大比率」，或切换为「仅覆盖底部」。",
-                        "ASS (Preserve All): script controls size/color. Use \"ASS Scale\" or switch to \"Bottom Only\"."
-                    )
-                }
-                AssOverrideMode.OVERRIDE_BOTTOM -> {
-                    subTitleView.setTextColor(UiKit.ACCENT_GREEN)
-                    subTitleView.text = I18n.t(
-                        "当前为 ASS 字幕（仅覆盖底部）：底部对白套用中/英自定义样式，顶部注释与屏幕字保留原样式。",
-                        "ASS (Bottom Only): bottom dialogue uses CN/EN styles; top signs/notes keep original style."
-                    )
-                }
-                AssOverrideMode.OVERRIDE_ALL -> {
-                    subTitleView.setTextColor(UiKit.ACCENT_GREEN)
-                    subTitleView.text = I18n.t(
-                        "当前为 ASS 字幕（全部覆盖）：所有对白均按中/英自定义样式统一渲染。",
-                        "ASS (Override All): all lines rendered with custom CN/EN styles."
-                    )
-                }
+        when {
+            fmt == PlayerSubtitleController.ActiveSubtitleFormat.ASS &&
+                subs.settings.assOverrideMode == AssOverrideMode.PRESERVE_ALL -> {
+                subTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                subTitleView.text = I18n.t(
+                    "当前为 ASS 原样式，预览仅供参考；在「ASS样式」切为底部/全部SRT样式后生效。",
+                    "Current ASS uses original style (preview only). Switch ASS Mode to SRT to apply."
+                )
             }
-        } else {
-            subTitleView.setTextColor(UiKit.ACCENT_GREEN)
-            subTitleView.text = when (activeStyleGroup) {
-                StyleGroup.GENERAL -> I18n.t(
-                    "支持双语过滤与位置调节；切至「中文/英文」可分别选字体与配色，导入新字体请到首页【设置】或【扫码配置】。",
-                    "Adjust bilingual & layout; switch to CN/EN for font & color. Import fonts via Home [Settings] or [QR Config]."
+            fmt == PlayerSubtitleController.ActiveSubtitleFormat.NONE -> {
+                subTitleView.setTextColor(UiKit.ACCENT_ORANGE)
+                subTitleView.text = I18n.t(
+                    "当前已关闭字幕，预览仅供参考；参数仍可修改并自动保存。",
+                    "Subtitles are off (preview for reference only); settings can still be edited & saved."
                 )
-                StyleGroup.CN -> I18n.t(
-                    "中文主样式（单语字幕也采用此样式），左右切换已导入字体与系统字体。",
-                    "Chinese / primary style; L/R switches custom and system fonts."
+            }
+            activeSrtTab == SrtTab.PRIMARY -> {
+                subTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                subTitleView.text = I18n.t(
+                    "主字幕（单语字幕也采用此样式），导入新字体请到首页【设置】或【扫码配置】。",
+                    "Primary style (also used for single-language subs). Import fonts via Home [Settings] or [QR Config]."
                 )
-                StyleGroup.EN -> I18n.t(
-                    "英文副样式（仅双语字幕生效），默认「跟随中文」字体，也可单独指定字体。",
-                    "English secondary style (bilingual only); defaults to CN font or pick separately."
+            }
+            else -> {
+                subTitleView.setTextColor(UiKit.ACCENT_GREEN)
+                subTitleView.text = I18n.t(
+                    "次字幕（双语英文行生效），各项均支持独立微调或设为「跟随主字幕」。",
+                    "Secondary style (bilingual English line); customize or set any item to \"Follow Primary\"."
                 )
             }
         }
     }
 
-    private fun refreshStyleRowValues() {
+    private fun isSrtRowDisabled(rowIdx: Int): Boolean {
         val s = host.subtitles().settings
-        val groupLabel = when (activeStyleGroup) {
-            StyleGroup.GENERAL -> I18n.t("通用", "General")
-            StyleGroup.CN -> I18n.t("中文", "Chinese")
-            StyleGroup.EN -> I18n.t("英文", "English")
+        return when (activeSrtTab) {
+            SrtTab.PRIMARY -> rowIdx == 6 && s.cnStyle.strokeMode == 0
+            SrtTab.SECONDARY -> rowIdx == 6 && s.enStyle.resolveWithPrimary(s.cnStyle).strokeMode == 0
         }
+    }
 
-        val values: List<String> = when (activeStyleGroup) {
-            StyleGroup.GENERAL -> listOf(
-                groupLabel,
-                s.bilingualMode.label,
-                I18n.t("距底 ${s.bottomMarginPercent}%", "Bottom ${s.bottomMarginPercent}%"),
-                s.bgLabel(),
-                s.assOverrideMode.label,
-                if (s.assOverrideMode == AssOverrideMode.OVERRIDE_ALL) {
-                    I18n.t("未启用", "Off")
-                } else {
-                    "${s.assScalePercent}%"
-                },
-                I18n.t("按确定重置", "Press OK")
-            )
-            StyleGroup.CN, StyleGroup.EN -> {
-                val ls = currentEditingLangStyle()
-                val isEn = activeStyleGroup == StyleGroup.EN
+    private fun refreshSrtStyleValues() {
+        val s = host.subtitles().settings
+        val resolvedEn = s.enStyle.resolveWithPrimary(s.cnStyle)
+        val values: List<String> = when (activeSrtTab) {
+            SrtTab.PRIMARY -> {
+                val ls = s.cnStyle
                 listOf(
-                    groupLabel,
-                    SubtitleFontManager.labelForSelection(context, isEnglish = isEn),
-                    "${ls.scalePercent}%",
+                    SubtitleFontManager.labelForSelection(context, isEnglish = false),
+                    ls.scaleLabel(),
                     ls.weightLabel(),
                     ls.colorLabel(),
                     ls.brightnessLabel(),
                     ls.strokeLabel(),
-                    if (ls.strokeMode == 0) I18n.t("未启用", "Off") else ls.borderAlphaLabel()
+                    if (ls.strokeMode == 0) I18n.t("未启用", "Off") else ls.borderAlphaLabel(),
+                    s.bgLabel(),
+                    I18n.t("距底 ${s.srtBottomMarginPercent}%", "Bottom ${s.srtBottomMarginPercent}%"),
+                    s.srtBilingualMode.label,
+                    I18n.t("按确定重置", "Press OK")
+                )
+            }
+            SrtTab.SECONDARY -> {
+                val ls = s.enStyle
+                listOf(
+                    SubtitleFontManager.labelForSelection(context, isEnglish = true),
+                    ls.scaleLabel(),
+                    ls.weightLabel(),
+                    ls.colorLabel(),
+                    ls.brightnessLabel(),
+                    ls.strokeLabel(),
+                    if (resolvedEn.strokeMode == 0) I18n.t("未启用", "Off") else ls.borderAlphaLabel(),
+                    I18n.t("按确定重置", "Press OK")
                 )
             }
         }
 
-        val isLangTab = activeStyleGroup == StyleGroup.CN || activeStyleGroup == StyleGroup.EN
-        val ls = currentEditingLangStyle()
+        val resetIdx = if (activeSrtTab == SrtTab.PRIMARY) 10 else 7
+        val swatchStyle = if (activeSrtTab == SrtTab.PRIMARY) s.cnStyle else resolvedEn
 
         styleRowHolders.forEachIndexed { i, holder ->
-            val disabled = isStyleRowDisabled(i)
-            val isResetRow = activeStyleGroup == StyleGroup.GENERAL && i == 6
+            val disabled = isSrtRowDisabled(i)
+            val isResetRow = i == resetIdx
             holder.valueView.text = values.getOrElse(i) { "" }
             holder.row.alpha = if (disabled) 0.45f else 1.0f
             holder.labelView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.TEXT_PRIMARY)
@@ -1089,7 +1337,6 @@ class PlayerPanelController(
                 when {
                     disabled -> UiKit.TEXT_MUTED
                     isResetRow -> UiKit.ACCENT_ORANGE
-                    i == 0 -> Color.parseColor("#80D8FF")
                     else -> UiKit.ACCENT_BLUE
                 }
             )
@@ -1097,19 +1344,30 @@ class PlayerPanelController(
             holder.leftArrow.visibility = arrowVis
             holder.rightArrow.visibility = arrowVis
 
-            if (isLangTab && (i == 4 || i == 5)) {
+            if (i == 3 || i == 4) {
                 holder.colorSwatch.visibility = View.VISIBLE
                 holder.colorSwatch.background = UiKit.roundedBg(
                     context,
-                    ls.effectiveTextColor(),
+                    swatchStyle.effectiveTextColor(),
                     4,
-                    if (ls.strokeMode > 0) ls.effectiveBorderColor() else UiKit.BORDER_NORMAL,
+                    if (swatchStyle.strokeMode > 0) swatchStyle.effectiveBorderColor() else UiKit.BORDER_NORMAL,
                     2
                 )
             } else {
                 holder.colorSwatch.visibility = View.GONE
             }
         }
+    }
+
+    private fun cycleWithFollow(current: Int, maxIndex: Int, delta: Int): Int {
+        val options = (-1..maxIndex).toList()
+        val curIdx = options.indexOf(current).coerceAtLeast(0)
+        return options[(curIdx + delta + options.size) % options.size]
+    }
+
+    private fun cycleSecondaryScale(current: Int, delta: Int): Int {
+        val curIdx = SECONDARY_SCALES.indexOf(current).coerceAtLeast(0)
+        return SECONDARY_SCALES[(curIdx + delta + SECONDARY_SCALES.size) % SECONDARY_SCALES.size]
     }
 
     private fun cycleSubtitleFont(isEnglish: Boolean, delta: Int) {
@@ -1135,99 +1393,107 @@ class PlayerPanelController(
         host.subtitles().refreshFonts()
     }
 
-    private fun adjustStyleRow(rowIdx: Int, delta: Int, fromConfirm: Boolean = false) {
-        if (rowIdx == 0) {
-            val all = StyleGroup.values()
-            activeStyleGroup = all[(activeStyleGroup.ordinal + delta + all.size) % all.size]
-            selectedIndex = 0
-            rebuild()
-            host.onRenderSubtitles()
-            return
-        }
-        if (isStyleRowDisabled(rowIdx)) return
-
+    private fun adjustSrtStyleRow(rowIdx: Int, delta: Int, fromConfirm: Boolean) {
+        if (isSrtRowDisabled(rowIdx)) return
         val subs = host.subtitles()
         val s = subs.settings
-        when (activeStyleGroup) {
-            StyleGroup.GENERAL -> {
+
+        when (activeSrtTab) {
+            SrtTab.PRIMARY -> {
+                val cur = s.cnStyle
                 when (rowIdx) {
-                    1 -> {
-                        val all = BilingualDisplayMode.values()
-                        val next = all[(s.bilingualMode.ordinal + delta + all.size) % all.size]
-                        subs.updateSettings(s.copy(bilingualMode = next))
+                    0 -> cycleSubtitleFont(isEnglish = false, delta = delta)
+                    1 -> subs.updateSettings(s.copy(cnStyle = cur.copy(scalePercent = (cur.scalePercent + delta * 10).coerceIn(60, 200))))
+                    2 -> {
+                        val len = SubtitleLangStyle.WEIGHT_LABELS_ZH.size
+                        subs.updateSettings(s.copy(cnStyle = cur.copy(weightIndex = (cur.weightIndex + delta + len) % len)))
                     }
-                    2 -> subs.updateSettings(
-                        s.copy(bottomMarginPercent = (s.bottomMarginPercent + delta * 2).coerceIn(2, 45))
-                    )
                     3 -> {
+                        val len = SubtitleLangStyle.COLOR_VALUES.size
+                        subs.updateSettings(s.copy(cnStyle = cur.copy(colorIndex = (cur.colorIndex + delta + len) % len)))
+                    }
+                    4 -> {
+                        val len = SubtitleLangStyle.BRIGHTNESS_FACTORS.size
+                        subs.updateSettings(s.copy(cnStyle = cur.copy(brightnessIndex = (cur.brightnessIndex + delta + len) % len)))
+                    }
+                    5 -> {
+                        val len = SubtitleLangStyle.STROKE_LABELS_ZH.size
+                        subs.updateSettings(s.copy(cnStyle = cur.copy(strokeMode = (cur.strokeMode + delta + len) % len)))
+                    }
+                    6 -> {
+                        val len = SubtitleLangStyle.BORDER_ALPHA_VALUES.size
+                        subs.updateSettings(s.copy(cnStyle = cur.copy(borderAlphaIndex = (cur.borderAlphaIndex + delta + len) % len)))
+                    }
+                    7 -> {
                         val len = SubtitleSettings.BG_LABELS_ZH.size
                         subs.updateSettings(s.copy(bgMode = (s.bgMode + delta + len) % len))
                     }
-                    4 -> {
-                        val all = AssOverrideMode.values()
-                        val next = all[(s.assOverrideMode.ordinal + delta + all.size) % all.size]
-                        subs.updateSettings(s.copy(assOverrideMode = next))
+                    8 -> subs.updateSettings(s.copy(srtBottomMarginPercent = (s.srtBottomMarginPercent + delta * 2).coerceIn(2, 45)))
+                    9 -> {
+                        val all = BilingualDisplayMode.values()
+                        val next = all[(s.srtBilingualMode.ordinal + delta + all.size) % all.size]
+                        subs.updateSettings(s.copy(srtBilingualMode = next))
                     }
-                    5 -> subs.updateSettings(
-                        s.copy(assScalePercent = (s.assScalePercent + delta * 10).coerceIn(60, 200))
-                    )
-                    6 -> {
+                    10 -> {
                         if (fromConfirm) {
-                            subs.updateSettings(SubtitleSettings.defaults())
-                            SubtitleFontManager.resetSelection(context)
-                            subs.refreshFonts()
-                            host.showAlert(I18n.t("已恢复默认字幕样式", "Subtitle style reset to defaults"), 2_000L)
+                            subs.resetSrtPrimaryDefaults()
+                            host.showAlert(I18n.t("已恢复主字幕默认样式", "Primary SRT style reset"), 2_000L)
                         } else {
                             return
                         }
                     }
                 }
             }
-            StyleGroup.CN, StyleGroup.EN -> {
-                if (rowIdx == 1) {
-                    cycleSubtitleFont(isEnglish = activeStyleGroup == StyleGroup.EN, delta = delta)
-                    refreshStyleRowValues()
-                    host.onRenderSubtitles()
-                    return
-                }
-                val cur = currentEditingLangStyle()
-                val updated = when (rowIdx) {
-                    2 -> cur.copy(scalePercent = (cur.scalePercent + delta * 10).coerceIn(60, 200))
-                    3 -> {
-                        val len = SubtitleLangStyle.WEIGHT_LABELS_ZH.size
-                        cur.copy(weightIndex = (cur.weightIndex + delta + len) % len)
-                    }
-                    4 -> {
-                        val len = SubtitleLangStyle.COLOR_VALUES.size
-                        cur.copy(colorIndex = (cur.colorIndex + delta + len) % len)
-                    }
-                    5 -> {
-                        val len = SubtitleLangStyle.BRIGHTNESS_FACTORS.size
-                        cur.copy(brightnessIndex = (cur.brightnessIndex + delta + len) % len)
-                    }
-                    6 -> {
-                        val len = SubtitleLangStyle.STROKE_LABELS_ZH.size
-                        cur.copy(strokeMode = (cur.strokeMode + delta + len) % len)
-                    }
+            SrtTab.SECONDARY -> {
+                val cur = s.enStyle
+                when (rowIdx) {
+                    0 -> cycleSubtitleFont(isEnglish = true, delta = delta)
+                    1 -> subs.updateSettings(s.copy(enStyle = cur.copy(scalePercent = cycleSecondaryScale(cur.scalePercent, delta))))
+                    2 -> subs.updateSettings(s.copy(enStyle = cur.copy(weightIndex = cycleWithFollow(cur.weightIndex, SubtitleLangStyle.WEIGHT_LABELS_ZH.lastIndex, delta))))
+                    3 -> subs.updateSettings(s.copy(enStyle = cur.copy(colorIndex = cycleWithFollow(cur.colorIndex, SubtitleLangStyle.COLOR_VALUES.lastIndex, delta))))
+                    4 -> subs.updateSettings(s.copy(enStyle = cur.copy(brightnessIndex = cycleWithFollow(cur.brightnessIndex, SubtitleLangStyle.BRIGHTNESS_FACTORS.lastIndex, delta))))
+                    5 -> subs.updateSettings(s.copy(enStyle = cur.copy(strokeMode = cycleWithFollow(cur.strokeMode, SubtitleLangStyle.STROKE_LABELS_ZH.lastIndex, delta))))
+                    6 -> subs.updateSettings(s.copy(enStyle = cur.copy(borderAlphaIndex = cycleWithFollow(cur.borderAlphaIndex, SubtitleLangStyle.BORDER_ALPHA_VALUES.lastIndex, delta))))
                     7 -> {
-                        val len = SubtitleLangStyle.BORDER_ALPHA_VALUES.size
-                        cur.copy(borderAlphaIndex = (cur.borderAlphaIndex + delta + len) % len)
+                        if (fromConfirm) {
+                            subs.resetSrtSecondaryDefaults()
+                            host.showAlert(I18n.t("已恢复次字幕默认样式", "Secondary SRT style reset"), 2_000L)
+                        } else {
+                            return
+                        }
                     }
-                    else -> cur
-                }
-                if (activeStyleGroup == StyleGroup.CN) {
-                    subs.updateSettings(s.copy(cnStyle = updated))
-                } else {
-                    subs.updateSettings(s.copy(enStyle = updated))
                 }
             }
         }
 
-        refreshStyleRowValues()
-        if (activeMode == Mode.SUB_STYLE) {
-            updateStylePanelSubtitleTip()
-        }
+        refreshSrtStyleValues()
+        updateSrtStyleTip()
         host.onRenderSubtitles()
+    }
+
+    private fun updateSrtTabBarVisual() {
+        if (srtTabBar.visibility != View.VISIBLE) return
+        val barFocused = selectedIndex == -1
+        srtTabBar.background = if (barFocused) {
+            UiKit.roundedBg(context, Color.parseColor("#182334"), 8, UiKit.ACCENT_BLUE, 2)
+        } else {
+            UiKit.roundedBg(context, Color.parseColor("#121620"), 8, UiKit.BORDER_NORMAL, 1)
+        }
+
+        val isPrimary = activeSrtTab == SrtTab.PRIMARY
+        srtPrimaryTab.background = if (isPrimary) {
+            UiKit.roundedBg(context, Color.parseColor("#2979FF"), 6, Color.parseColor("#448AFF"), 1)
+        } else {
+            UiKit.roundedBg(context, Color.TRANSPARENT, 6)
+        }
+        srtPrimaryTabText.setTextColor(if (isPrimary) Color.WHITE else UiKit.TEXT_SECONDARY)
+
+        srtSecondaryTab.background = if (!isPrimary) {
+            UiKit.roundedBg(context, Color.parseColor("#2979FF"), 6, Color.parseColor("#448AFF"), 1)
+        } else {
+            UiKit.roundedBg(context, Color.TRANSPARENT, 6)
+        }
+        srtSecondaryTabText.setTextColor(if (!isPrimary) Color.WHITE else UiKit.TEXT_SECONDARY)
     }
 
     private fun buildAudioPanel() {
@@ -1406,6 +1672,7 @@ class PlayerPanelController(
     }
 
     private fun updateHighlight() {
+        updateSrtTabBarVisual()
         rows.forEachIndexed { idx, row ->
             val selected = idx == selectedIndex
             row.background = if (selected) {
@@ -1413,6 +1680,10 @@ class PlayerPanelController(
             } else {
                 UiKit.roundedBg(context, UiKit.BG_CARD, 6, UiKit.BORDER_NORMAL, 1)
             }
+        }
+        if (selectedIndex < 0) {
+            scrollView.post { scrollView.smoothScrollTo(0, 0) }
+            return
         }
         val targetRow = rows.getOrNull(selectedIndex) ?: return
         scrollView.post {
