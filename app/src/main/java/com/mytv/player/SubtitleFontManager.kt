@@ -720,8 +720,4 @@ object SubtitleFontManager {
             (buf[off + 3].toLong() and 0xFF)
     }
 
-    // 临时兼容旧调用（第 2 批替换 PlayerPanelController/PlayerActivity 后即不再使用）
-    @Suppress("UNUSED_PARAMETER")
-    fun startUploadServer(context: Context, onEvent: (event: String, fontName: String) -> Unit): String? = null
-    fun stopUploadServer() = Unit
 }
