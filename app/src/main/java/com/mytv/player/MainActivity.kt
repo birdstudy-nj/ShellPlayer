@@ -1181,11 +1181,11 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 18))
         }
 
-        val qrSize = UiKit.dp(this, 210)
+        val qrSize = UiKit.dp(this, 164)
         val qrView = ImageView(this).apply {
             setImageBitmap(WebConfigServer.generateQrBitmap(url, qrSize))
-            setBackgroundColor(Color.WHITE)
-            setPadding(UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 8))
+            scaleType = ImageView.ScaleType.FIT_XY
+            layoutParams = LinearLayout.LayoutParams(qrSize, qrSize)
         }
         box.addView(qrView)
 
@@ -1242,26 +1242,9 @@ class MainActivity : Activity() {
         val writableUsbs = StorageHelper.detectWritableUsbCacheDirs(this)
         val hasUsb = writableUsbs.isNotEmpty()
 
-        val usbOptions = mutableListOf<Pair<String, String>>()
-        if (hasUsb) {
-            usbOptions.add(I18n.t("自动选择外接 U 盘（不写内置闪存）", "Auto-select USB drive (protects internal flash)") to "")
-            writableUsbs.forEach { dir ->
-                val availMb = CacheConfigHelper.availableSpaceMb(dir)
-                usbOptions.add(
-                    I18n.t("外接盘：${dir.name}（可用 ${availMb}MB）", "USB: ${dir.name} (${availMb}MB free)") to dir.absolutePath
-                )
-            }
-        } else {
-            usbOptions.add(
-                I18n.t("未检测到可写外接 U 盘（仅用纯内存，不写内置闪存）", "No writable USB detected (RAM only, internal flash protected)") to ""
-            )
-        }
-        var selectedUsbIdx = usbOptions.indexOfFirst { it.second == settings.usbCachePath }.coerceAtLeast(0)
-
         fun currentUsbAvailMb(): Int {
             if (!hasUsb) return 0
-            val chosenPath = usbOptions.getOrNull(selectedUsbIdx)?.second.orEmpty()
-            val dir = if (chosenPath.isNotBlank()) File(chosenPath) else writableUsbs.first()
+            val dir = writableUsbs.firstOrNull { it.absolutePath == settings.usbCachePath } ?: writableUsbs.first()
             return CacheConfigHelper.availableSpaceMb(dir)
         }
 
@@ -1273,26 +1256,34 @@ class MainActivity : Activity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 22), UiKit.dp(this@MainActivity, 16))
+            setPadding(
+                UiKit.dp(this@MainActivity, 22),
+                UiKit.dp(this@MainActivity, 14),
+                UiKit.dp(this@MainActivity, 22),
+                UiKit.dp(this@MainActivity, 16)
+            )
         }
 
-        // 1. 顶部语言切换条（跟随系统 / 中文 / English）
+        val labelMinW = UiKit.dp(this, 96)
+
+        // 1. 界面语言
         val langRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) }
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 16) }
         }
         langRow.addView(TextView(this).apply {
             text = I18n.t("界面语言", "Language")
             textSize = 14f
             setTextColor(UiKit.TEXT_PRIMARY)
+            minWidth = labelMinW
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = UiKit.dp(this@MainActivity, 14) }
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 12) }
         })
 
         val langChoices = listOf(
@@ -1351,16 +1342,36 @@ class MainActivity : Activity() {
         updateLangTabsUi()
         container.addView(langRow)
 
-        // 2. 自适应三档缓冲配置
-        container.addView(TextView(this).apply {
+        // 2. 缓冲设置（与「界面语言」「匿名使用统计」保持统一标题层级）
+        val cacheHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 8) }
+        }
+        cacheHeaderRow.addView(TextView(this).apply {
+            text = I18n.t("缓冲设置", "Cache Settings")
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 10) }
+        })
+        cacheHeaderRow.addView(TextView(this).apply {
             text = I18n.t(
-                "自适应三档缓冲配置（本机可用堆约 ${memPreset.maxHeapMb}MB · 推荐 T1 ${memPreset.recommendedTier1Mb}MB / T2 ${memPreset.recommendedTier2Mb}MB）",
-                "3-Tier Adaptive Cache (Heap ~${memPreset.maxHeapMb}MB · Suggested T1 ${memPreset.recommendedTier1Mb}MB / T2 ${memPreset.recommendedTier2Mb}MB)"
+                "本机可用堆约 ${memPreset.maxHeapMb}MB · 推荐 T1 ${memPreset.recommendedTier1Mb}MB / T2 ${memPreset.recommendedTier2Mb}MB",
+                "Heap ~${memPreset.maxHeapMb}MB · Suggested T1 ${memPreset.recommendedTier1Mb}MB / T2 ${memPreset.recommendedTier2Mb}MB"
             )
             textSize = 12f
             setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 8))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        container.addView(cacheHeaderRow)
 
         val tiersRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1446,7 +1457,7 @@ class MainActivity : Activity() {
         val warnView = TextView(this).apply {
             textSize = 12f
             setTextColor(UiKit.ACCENT_WARN)
-            setPadding(0, UiKit.dp(this@MainActivity, 7), 0, UiKit.dp(this@MainActivity, 2))
+            setPadding(0, UiKit.dp(this@MainActivity, 7), 0, 0)
             visibility = View.GONE
         }
         container.addView(warnView)
@@ -1495,49 +1506,7 @@ class MainActivity : Activity() {
         if (hasUsb) t3Input.addTextChangedListener(watcher)
         refreshCacheWarnings()
 
-        // 3. 外接 U 盘缓存路径
-        container.addView(UiKit.fieldLabel(this, I18n.t("外接 U 盘缓存路径（仅允许通过校验的真实 U 盘）", "External USB Cache Drive (verified USB only)")))
-        val usbSelectorText = TextView(this).apply {
-            text = usbOptions[selectedUsbIdx].first
-            textSize = 14f
-            setTextColor(if (hasUsb) UiKit.TEXT_PRIMARY else UiKit.TEXT_MUTED)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val arrowPx = UiKit.dp(this, 12)
-        val usbSelectorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isFocusable = hasUsb
-            isClickable = hasUsb
-            alpha = if (hasUsb) 1.0f else 0.55f
-            background = UiKit.focusableCardBg(this@MainActivity, 6)
-            setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 10))
-            addView(usbSelectorText)
-            if (hasUsb) {
-                addView(ImageView(this@MainActivity).apply {
-                    setImageDrawable(UiKit.createArrowDownIcon(this@MainActivity, 12, UiKit.TEXT_SECONDARY))
-                    layoutParams = LinearLayout.LayoutParams(arrowPx, arrowPx).apply {
-                        leftMargin = UiKit.dp(this@MainActivity, 10)
-                    }
-                })
-                setOnClickListener {
-                    showDarkOptionPicker(
-                        title = I18n.t("选择外接 U 盘缓存盘", "Select External USB Drive"),
-                        options = usbOptions.map { it.first },
-                        selectedIdx = selectedUsbIdx
-                    ) { picked ->
-                        selectedUsbIdx = picked
-                        usbSelectorText.text = usbOptions[picked].first
-                        refreshCacheWarnings()
-                    }
-                }
-            }
-        }
-        container.addView(usbSelectorRow)
-
-        // 3.5 匿名使用统计开关（关闭时弹窗诚恳挽留）
+        // 3. 匿名使用统计
         var selectedAnalytics = AnalyticsClient.isEnabled(this)
         val analyticsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1546,7 +1515,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = UiKit.dp(this@MainActivity, 12)
+                topMargin = UiKit.dp(this@MainActivity, 16)
                 bottomMargin = UiKit.dp(this@MainActivity, 2)
             }
         }
@@ -1554,10 +1523,11 @@ class MainActivity : Activity() {
             text = I18n.t("匿名使用统计", "Anonymous Stats")
             textSize = 14f
             setTextColor(UiKit.TEXT_PRIMARY)
+            minWidth = labelMinW
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = UiKit.dp(this@MainActivity, 14) }
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 12) }
         })
 
         val analyticsChoices = listOf(
@@ -1677,7 +1647,7 @@ class MainActivity : Activity() {
             )
             textSize = 11f
             setTextColor(UiKit.TEXT_SECONDARY)
-            setPadding(0, UiKit.dp(this@MainActivity, 2), 0, UiKit.dp(this@MainActivity, 4))
+            setPadding(0, UiKit.dp(this@MainActivity, 4), 0, 0)
         })
 
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
@@ -1688,7 +1658,7 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, UiKit.dp(this@MainActivity, 2), 0, 0)
+            setPadding(0, UiKit.dp(this@MainActivity, 16), 0, 0)
         }
 
         btnRow.addView(UiKit.tvButton(this, I18n.t("恢复推荐值", "Reset Defaults")) {
@@ -1722,11 +1692,10 @@ class MainActivity : Activity() {
             } else {
                 settings.tier3UsbMb
             }
-            val selectedUsb = usbOptions[selectedUsbIdx].second
             AppStore.saveSettings(
                 this,
                 AppSettings(
-                    usbCachePath = selectedUsb,
+                    usbCachePath = "",
                     tier1MemMb = parsedT1,
                     tier2MemMb = parsedT2,
                     tier3UsbMb = parsedT3,
@@ -1749,6 +1718,7 @@ class MainActivity : Activity() {
         container.addView(btnRow)
         UiKit.showDarkDialog(dialog)
     }
+
     private fun updateAboutButtonBadge() {
         if (!::aboutBtn.isInitialized) return
         val base = I18n.t("关于", "About")
@@ -1831,7 +1801,6 @@ class MainActivity : Activity() {
         }
 
         val qrSizePx = UiKit.dp(this, 164)
-        val qrFramePad = UiKit.dp(this, 6)
 
         fun createQrCard(leftMarginDp: Int): Triple<LinearLayout, ImageView, Pair<TextView, TextView>> {
             val card = LinearLayout(this).apply {
@@ -1849,8 +1818,7 @@ class MainActivity : Activity() {
                 }
             }
             val qrIv = ImageView(this).apply {
-                setBackgroundColor(Color.WHITE)
-                setPadding(qrFramePad, qrFramePad, qrFramePad, qrFramePad)
+                scaleType = ImageView.ScaleType.FIT_XY
                 layoutParams = LinearLayout.LayoutParams(qrSizePx, qrSizePx)
             }
             val titleTv = TextView(this).apply {
@@ -1971,5 +1939,4 @@ class MainActivity : Activity() {
         UiKit.showDarkDialog(dialog)
         closeBtn.post { closeBtn.requestFocusFromTouch() }
     }
-
 }
