@@ -25,7 +25,6 @@ class PlayerPanelController(
         SUB_TRACK,
         SUB_SYNC,
         SUB_STYLE,
-        SUB_FONT_UPLOAD,
         AUDIO,
         RATIO,
         DEBUG,
@@ -115,12 +114,11 @@ class PlayerPanelController(
     private var syncStatusTextView: TextView? = null
     private var syncAccelTextView: TextView? = null
     private var debugAccessUrl: String? = null
-    private var fontUploadUrl: String? = null
     private var syncHoldStartMs: Long = 0L
     private var syncLastStepMs: Long = 0L
 
     val isOpen: Boolean get() = activeMode != Mode.NONE
-    val isStyleOpen: Boolean get() = activeMode == Mode.SUB_STYLE || activeMode == Mode.SUB_FONT_UPLOAD
+    val isStyleOpen: Boolean get() = activeMode == Mode.SUB_STYLE
     val isDebugOpen: Boolean get() = activeMode == Mode.DEBUG
     val isTrackOpen: Boolean get() = activeMode == Mode.SUB_TRACK
     val isAudioOpen: Boolean get() = activeMode == Mode.AUDIO
@@ -206,42 +204,13 @@ class PlayerPanelController(
             PlaybackDebugRecorder.stopWebServer()
             debugAccessUrl = null
         }
-        if (activeMode == Mode.SUB_FONT_UPLOAD && mode != Mode.SUB_FONT_UPLOAD) {
-            SubtitleFontManager.stopUploadServer()
-            fontUploadUrl = null
-        }
 
         activeMode = mode
-        if (mode == Mode.SUB_STYLE || mode == Mode.DEBUG || mode == Mode.SUB_FONT_UPLOAD) {
+        if (mode == Mode.SUB_STYLE || mode == Mode.DEBUG) {
             selectedIndex = 0
         }
         if (mode == Mode.DEBUG) {
             debugAccessUrl = PlaybackDebugRecorder.startWebServer()
-        }
-        if (mode == Mode.SUB_FONT_UPLOAD) {
-            fontUploadUrl = SubtitleFontManager.startUploadServer(context) { event, fontName ->
-                host.subtitles().refreshFonts()
-                when (event) {
-                    "UPLOAD" -> host.showAlert(
-                        I18n.t(
-                            "已收到字体：${SubtitleFontManager.displayNameOf(fontName)}",
-                            "Font uploaded: ${SubtitleFontManager.displayNameOf(fontName)}"
-                        )
-                    )
-                    "APPLY" -> host.showAlert(
-                        I18n.t(
-                            "已切换字体：${if (fontName.isBlank()) "系统默认" else SubtitleFontManager.displayNameOf(fontName)}",
-                            "Font applied: ${if (fontName.isBlank()) "System" else SubtitleFontManager.displayNameOf(fontName)}"
-                        )
-                    )
-                    "DELETE" -> host.showAlert(I18n.t("已删除自定义字体", "Custom font deleted"))
-                }
-                if (activeMode == Mode.SUB_FONT_UPLOAD) {
-                    updateFontUploadStatusText()
-                } else if (activeMode == Mode.SUB_STYLE) {
-                    refreshStyleRowValues()
-                }
-            }
         }
         syncHoldStartMs = 0L
 
@@ -251,7 +220,7 @@ class PlayerPanelController(
                 (screenW * 0.25f).toInt().coerceIn(UiKit.dp(context, 250), UiKit.dp(context, 350))
             Mode.SUB_SYNC ->
                 (screenW * 0.32f).toInt().coerceIn(UiKit.dp(context, 330), UiKit.dp(context, 440))
-            Mode.DEBUG, Mode.SUB_FONT_UPLOAD ->
+            Mode.DEBUG ->
                 (screenW * 0.34f).toInt().coerceIn(UiKit.dp(context, 320), UiKit.dp(context, 420))
             Mode.SUB_STYLE ->
                 (screenW * 0.36f).toInt().coerceIn(UiKit.dp(context, 350), UiKit.dp(context, 480))
@@ -271,17 +240,12 @@ class PlayerPanelController(
         if (activeMode == Mode.NONE) return
         val wasSync = activeMode == Mode.SUB_SYNC
         val wasDebug = activeMode == Mode.DEBUG
-        val wasFontUpload = activeMode == Mode.SUB_FONT_UPLOAD
         activeMode = Mode.NONE
         syncHoldStartMs = 0L
         card.visibility = View.GONE
         if (wasDebug) {
             PlaybackDebugRecorder.stopWebServer()
             debugAccessUrl = null
-        }
-        if (wasFontUpload) {
-            SubtitleFontManager.stopUploadServer()
-            fontUploadUrl = null
         }
         if (wasSync) {
             host.onSaveProgress()
@@ -301,7 +265,6 @@ class PlayerPanelController(
             Mode.SUB_TRACK -> buildSubtitleTrackPanel()
             Mode.SUB_SYNC -> buildSubtitleSyncPanel()
             Mode.SUB_STYLE -> buildSubtitleStylePanel()
-            Mode.SUB_FONT_UPLOAD -> buildFontUploadPanel()
             Mode.AUDIO -> buildAudioPanel()
             Mode.RATIO -> buildRatioPanel()
             Mode.DEBUG -> buildDebugPanel()
@@ -340,29 +303,9 @@ class PlayerPanelController(
         }
     }
 
-    private fun updateFontUploadStatusText() {
-        if (activeMode != Mode.SUB_FONT_UPLOAD) return
-        val count = SubtitleFontManager.listFonts(context).size
-        val curCn = SubtitleFontManager.labelForSelection(context, isEnglish = false)
-        subTitleView.visibility = View.VISIBLE
-        subTitleView.setTextColor(UiKit.ACCENT_GREEN)
-        subTitleView.text = I18n.t(
-            "已存 $count 款字体 · 当前中文：$curCn",
-            "$count custom font(s) · Active CN: $curCn"
-        )
-    }
-
     fun handleKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (activeMode == Mode.NONE) return false
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (activeMode == Mode.SUB_FONT_UPLOAD) {
-                open(Mode.SUB_STYLE)
-            } else {
-                close()
-            }
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_MENU) {
+        if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
             close()
             return true
         }
@@ -395,12 +338,6 @@ class PlayerPanelController(
                     KeyEvent.KEYCODE_DPAD_RIGHT -> adjustStyleRow(selectedIndex, +1, fromConfirm = false)
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER ->
                         adjustStyleRow(selectedIndex, +1, fromConfirm = true)
-                }
-                true
-            }
-            Mode.SUB_FONT_UPLOAD -> {
-                when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> open(Mode.SUB_STYLE)
                 }
                 true
             }
@@ -481,85 +418,6 @@ class PlayerPanelController(
         return false
     }
 
-    private fun buildFontUploadPanel() {
-        titleView.text = I18n.t("扫码上传字幕字体", "Upload Subtitle Font")
-        updateFontUploadStatusText()
-
-        val qrBox = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = UiKit.roundedBg(context, UiKit.BG_CARD, 8, UiKit.BORDER_NORMAL, 1)
-            setPadding(
-                UiKit.dp(context, 12),
-                UiKit.dp(context, 10),
-                UiKit.dp(context, 12),
-                UiKit.dp(context, 10)
-            )
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiKit.dp(context, 8) }
-        }
-
-        val url = fontUploadUrl
-        if (url != null) {
-            val qrPx = UiKit.dp(context, 152)
-            qrBox.addView(ImageView(context).apply {
-                setImageBitmap(WebConfigServer.generateQrBitmap(url, qrPx))
-                setBackgroundColor(Color.WHITE)
-                setPadding(
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6)
-                )
-                layoutParams = LinearLayout.LayoutParams(qrPx, qrPx)
-            })
-            qrBox.addView(TextView(context).apply {
-                text = url
-                textSize = 12f
-                gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#80D8FF"))
-                setPadding(0, UiKit.dp(context, 8), 0, UiKit.dp(context, 3))
-            })
-            qrBox.addView(TextView(context).apply {
-                text = I18n.t(
-                    "手机连同一 Wi-Fi 扫码，选择 .ttf / .otf 字体上传\n上传后电视实时预览，并可在手机端管理删除",
-                    "Scan on same Wi-Fi to upload .ttf / .otf fonts.\nUpdates live on TV; manage or delete on phone."
-                )
-                textSize = 11f
-                gravity = Gravity.CENTER
-                setTextColor(UiKit.TEXT_SECONDARY)
-            })
-        } else {
-            qrBox.addView(TextView(context).apply {
-                text = I18n.t(
-                    "启动局域网上传服务失败，请检查网络连接",
-                    "Failed to start LAN upload server. Check network."
-                )
-                textSize = 12f
-                gravity = Gravity.CENTER
-                setTextColor(UiKit.ACCENT_WARN)
-            })
-        }
-        contentBox.addView(qrBox)
-
-        val backRow = createSimpleRow(
-            label = I18n.t("完成并返回字幕样式", "Done · Back to Subtitle Style"),
-            icon = RowIcon.CHECK,
-            isActive = true
-        ) {
-            open(Mode.SUB_STYLE)
-        }
-        rows.add(backRow)
-        contentBox.addView(backRow)
-
-        footerView.text = I18n.t(
-            "确定/返回回到样式面板 · 菜单键关闭",
-            "OK/Back returns to Style · Menu closes"
-        )
-    }
-
     private fun buildDebugPanel() {
         titleView.text = I18n.t("调试与诊断日志", "Debug & Diagnostics")
         updateDebugStatusText()
@@ -612,16 +470,10 @@ class PlayerPanelController(
 
         val url = debugAccessUrl
         if (url != null) {
-            val qrPx = UiKit.dp(context, 146)
+            val qrPx = UiKit.dp(context, 152)
             qrBox.addView(ImageView(context).apply {
                 setImageBitmap(WebConfigServer.generateQrBitmap(url, qrPx))
-                setBackgroundColor(Color.WHITE)
-                setPadding(
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6),
-                    UiKit.dp(context, 6)
-                )
+                scaleType = ImageView.ScaleType.FIT_XY
                 layoutParams = LinearLayout.LayoutParams(qrPx, qrPx)
             })
             qrBox.addView(TextView(context).apply {
@@ -901,7 +753,6 @@ class PlayerPanelController(
                 I18n.t("文字背景", "Background"),
                 I18n.t("ASS 样式", "ASS Mode"),
                 I18n.t("ASS 放大比率", "ASS Scale"),
-                I18n.t("扫码上传字体", "Upload Font"),
                 I18n.t("恢复默认样式", "Reset Defaults")
             )
             StyleGroup.CN, StyleGroup.EN -> listOf(
@@ -963,7 +814,7 @@ class PlayerPanelController(
             val valTv = TextView(context).apply {
                 textSize = 14f
                 isSingleLine = true
-                maxWidth = UiKit.dp(context, 150)
+                maxWidth = UiKit.dp(context, 165)
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(UiKit.ACCENT_BLUE)
             }
@@ -1044,9 +895,18 @@ class PlayerPanelController(
         } else {
             subTitleView.setTextColor(UiKit.ACCENT_GREEN)
             subTitleView.text = when (activeStyleGroup) {
-                StyleGroup.GENERAL -> I18n.t("支持双语过滤、扫码传字体与位置调节；切至「中文/英文」可分别选字体与配色。", "Adjust bilingual, upload custom fonts & layout; switch to CN/EN for font & color.")
-                StyleGroup.CN -> I18n.t("中文主样式（单语字幕也采用此样式），可左右切换自定义字体，无字体时按确定扫码上传。", "Chinese / primary style; L/R switches fonts, OK opens QR upload when empty.")
-                StyleGroup.EN -> I18n.t("英文副样式（仅双语字幕生效），默认「跟随中文」字体，也可单独指定英文字体。", "English secondary style (bilingual only); defaults to CN font or pick separately.")
+                StyleGroup.GENERAL -> I18n.t(
+                    "支持双语过滤与位置调节；切至「中文/英文」可分别选字体与配色，导入新字体请到首页【设置】或【扫码配置】。",
+                    "Adjust bilingual & layout; switch to CN/EN for font & color. Import fonts via Home [Settings] or [QR Config]."
+                )
+                StyleGroup.CN -> I18n.t(
+                    "中文主样式（单语字幕也采用此样式），左右切换已导入字体与系统字体。",
+                    "Chinese / primary style; L/R switches custom and system fonts."
+                )
+                StyleGroup.EN -> I18n.t(
+                    "英文副样式（仅双语字幕生效），默认「跟随中文」字体，也可单独指定字体。",
+                    "English secondary style (bilingual only); defaults to CN font or pick separately."
+                )
             }
         }
     }
@@ -1058,7 +918,6 @@ class PlayerPanelController(
             StyleGroup.CN -> I18n.t("中文", "Chinese")
             StyleGroup.EN -> I18n.t("英文", "English")
         }
-        val fontCount = SubtitleFontManager.listFonts(context).size
 
         val values: List<String> = when (activeStyleGroup) {
             StyleGroup.GENERAL -> listOf(
@@ -1072,8 +931,6 @@ class PlayerPanelController(
                 } else {
                     "${s.assScalePercent}%"
                 },
-                if (fontCount > 0) I18n.t("已存${fontCount}款 · 扫码", "$fontCount saved · QR")
-                else I18n.t("按确定扫码", "Scan QR"),
                 I18n.t("按确定重置", "Press OK")
             )
             StyleGroup.CN, StyleGroup.EN -> {
@@ -1097,21 +954,19 @@ class PlayerPanelController(
 
         styleRowHolders.forEachIndexed { i, holder ->
             val disabled = isStyleRowDisabled(i)
-            val isUploadRow = activeStyleGroup == StyleGroup.GENERAL && i == 6
-            val isResetRow = activeStyleGroup == StyleGroup.GENERAL && i == 7
+            val isResetRow = activeStyleGroup == StyleGroup.GENERAL && i == 6
             holder.valueView.text = values.getOrElse(i) { "" }
             holder.row.alpha = if (disabled) 0.45f else 1.0f
             holder.labelView.setTextColor(if (disabled) UiKit.TEXT_MUTED else UiKit.TEXT_PRIMARY)
             holder.valueView.setTextColor(
                 when {
                     disabled -> UiKit.TEXT_MUTED
-                    isUploadRow -> UiKit.ACCENT_GREEN
                     isResetRow -> UiKit.ACCENT_ORANGE
                     i == 0 -> Color.parseColor("#80D8FF")
                     else -> UiKit.ACCENT_BLUE
                 }
             )
-            val arrowVis = if (disabled || isResetRow || isUploadRow) View.INVISIBLE else View.VISIBLE
+            val arrowVis = if (disabled || isResetRow) View.INVISIBLE else View.VISIBLE
             holder.leftArrow.visibility = arrowVis
             holder.rightArrow.visibility = arrowVis
 
@@ -1130,34 +985,25 @@ class PlayerPanelController(
         }
     }
 
-    private fun cycleSubtitleFont(isEnglish: Boolean, delta: Int, fromConfirm: Boolean) {
-        val uploaded = SubtitleFontManager.listFonts(context)
-        if (fromConfirm && uploaded.isEmpty()) {
-            open(Mode.SUB_FONT_UPLOAD)
-            return
+    private fun cycleSubtitleFont(isEnglish: Boolean, delta: Int) {
+        val choices = if (isEnglish) {
+            SubtitleFontManager.getEnFontChoices(context)
+        } else {
+            SubtitleFontManager.getCnFontChoices(context)
         }
-        val choices = mutableListOf<String>()
-        if (isEnglish) {
-            choices.add(SubtitleFontManager.FONT_FOLLOW_CN)
-        }
-        choices.add(SubtitleFontManager.FONT_SYSTEM)
-        uploaded.forEach { choices.add(it.fileName) }
+        if (choices.isEmpty()) return
 
-        if (choices.size <= 1) {
-            host.showAlert(I18n.t("暂未上传字体，按确定扫码上传", "No custom fonts yet, press OK to upload"))
-            return
-        }
         val cur = if (isEnglish) {
             SubtitleFontManager.getSelectedEnFontId(context)
         } else {
             SubtitleFontManager.getSelectedCnFontId(context)
         }
-        val curIdx = choices.indexOf(cur).coerceAtLeast(0)
-        val nextId = choices[(curIdx + delta + choices.size) % choices.size]
+        val curIdx = choices.indexOfFirst { it.id == cur }.coerceAtLeast(0)
+        val next = choices[(curIdx + delta + choices.size) % choices.size]
         if (isEnglish) {
-            SubtitleFontManager.setSelectedEnFontId(context, nextId)
+            SubtitleFontManager.setSelectedEnFontId(context, next.id)
         } else {
-            SubtitleFontManager.setSelectedCnFontId(context, nextId)
+            SubtitleFontManager.setSelectedCnFontId(context, next.id)
         }
         host.subtitles().refreshFonts()
     }
@@ -1200,12 +1046,6 @@ class PlayerPanelController(
                     )
                     6 -> {
                         if (fromConfirm) {
-                            open(Mode.SUB_FONT_UPLOAD)
-                        }
-                        return
-                    }
-                    7 -> {
-                        if (fromConfirm) {
                             subs.updateSettings(SubtitleSettings.defaults())
                             SubtitleFontManager.resetSelection(context)
                             subs.refreshFonts()
@@ -1218,11 +1058,9 @@ class PlayerPanelController(
             }
             StyleGroup.CN, StyleGroup.EN -> {
                 if (rowIdx == 1) {
-                    cycleSubtitleFont(isEnglish = activeStyleGroup == StyleGroup.EN, delta = delta, fromConfirm = fromConfirm)
-                    if (activeMode == Mode.SUB_STYLE) {
-                        refreshStyleRowValues()
-                        host.onRenderSubtitles()
-                    }
+                    cycleSubtitleFont(isEnglish = activeStyleGroup == StyleGroup.EN, delta = delta)
+                    refreshStyleRowValues()
+                    host.onRenderSubtitles()
                     return
                 }
                 val cur = currentEditingLangStyle()
