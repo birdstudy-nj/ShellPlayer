@@ -26,6 +26,7 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
@@ -60,10 +61,54 @@ interface RandomAccessStream : Closeable {
 
 interface MediaSource {
     fun listDirectory(path: String): List<MediaEntry>
+    fun listFoldersAndFonts(path: String): List<MediaEntry>
     fun listSubtitles(dirPath: String): List<MediaEntry>
     fun getFileLength(path: String): Long
     fun openRandomAccess(path: String, knownLength: Long = -1L): RandomAccessStream
     fun readSmallFile(path: String, maxBytes: Int = 8 * 1024 * 1024): ByteArray
+
+    /**
+     * 流式拷贝文件到本地目标文件（供从本地/U盘/SMB/FTP/WebDAV 导入字体使用）
+     */
+    fun copyFileTo(
+        path: String,
+        destFile: File,
+        maxBytes: Long = SubtitleFontManager.MAX_FONT_BYTES,
+        knownLength: Long = -1L
+    ): Long {
+        openRandomAccess(path, knownLength).use { stream ->
+            val len = stream.length()
+            if (len > maxBytes) {
+                throw IOException(
+                    I18n.t(
+                        "文件超过 ${maxBytes / (1024L * 1024L)}MB 上限",
+                        "File exceeds ${maxBytes / (1024L * 1024L)}MB limit"
+                    )
+                )
+            }
+            stream.seek(0L)
+            var total = 0L
+            val buf = ByteArray(32 * 1024)
+            FileOutputStream(destFile).use { fos ->
+                while (true) {
+                    val n = stream.read(buf, 0, buf.size)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw IOException(
+                            I18n.t(
+                                "文件超过 ${maxBytes / (1024L * 1024L)}MB 上限",
+                                "File exceeds ${maxBytes / (1024L * 1024L)}MB limit"
+                            )
+                        )
+                    }
+                    fos.write(buf, 0, n)
+                }
+                fos.flush()
+            }
+            return total
+        }
+    }
 }
 
 private object StreamAbortPool {
@@ -392,6 +437,26 @@ class LocalMediaSource : MediaSource {
         return entries
     }
 
+    override fun listFoldersAndFonts(path: String): List<MediaEntry> {
+        val dir = File(path)
+        if (!dir.exists() || !dir.isDirectory || !dir.canRead()) {
+            throw IllegalStateException(
+                I18n.t("目录不可读或外接 U 盘未连接：$path", "Folder unreadable or USB not connected: $path")
+            )
+        }
+        val files = dir.listFiles() ?: return emptyList()
+        val entries = mutableListOf<MediaEntry>()
+        for (f in files) {
+            if (f.name.startsWith(".")) continue
+            if (f.isDirectory && f.canRead()) {
+                entries.add(MediaEntry(f.name, f.absolutePath, true, 0L, f.lastModified()))
+            } else if (f.isFile && SubtitleFontManager.isSupportedFontExt(f.name)) {
+                entries.add(MediaEntry(f.name, f.absolutePath, false, f.length(), f.lastModified()))
+            }
+        }
+        return entries
+    }
+
     override fun listSubtitles(dirPath: String): List<MediaEntry> {
         val dir = File(dirPath)
         if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return emptyList()
@@ -571,6 +636,31 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
         }
     }
 
+    override fun listFoldersAndFonts(path: String): List<MediaEntry> {
+        return executeWithAutoDialect { ctx, _ ->
+            val url = buildSmbUrl(path, true)
+            val dir = SmbFile(url, ctx)
+            val children = dir.listFiles() ?: return@executeWithAutoDialect emptyList()
+
+            val result = mutableListOf<MediaEntry>()
+            val baseRel = path.trim('/')
+            for (child in children) {
+                val rawName = child.name.trimEnd('/')
+                if (rawName.startsWith(".") || rawName.endsWith("$")) continue
+                val childRel = if (baseRel.isEmpty()) rawName else "$baseRel/$rawName"
+                val isDir = try { child.isDirectory } catch (_: Exception) { true }
+                val mtime = try { child.lastModified() } catch (_: Exception) { 0L }
+                if (isDir) {
+                    result.add(MediaEntry(rawName, childRel, true, 0L, mtime))
+                } else if (SubtitleFontManager.isSupportedFontExt(rawName)) {
+                    val len = try { child.length() } catch (_: Exception) { 0L }
+                    result.add(MediaEntry(rawName, childRel, false, len, mtime))
+                }
+            }
+            result
+        }
+    }
+
     override fun listSubtitles(dirPath: String): List<MediaEntry> {
         return try {
             executeWithAutoDialect { ctx, _ ->
@@ -636,7 +726,6 @@ class SmbMediaSource(private val config: ShortcutItem) : MediaSource {
                 override fun abort() {
                     aborted = true
                     val t = synchronized(stateLock) { readerThread }
-                    // 先中断正在阻塞等待 SMB 响应的读取线程，再异步关流，避免阻塞调用方 HTTP 线程
                     t?.interrupt()
                     StreamAbortPool.run {
                         try { raf.close() } catch (_: Exception) {}
@@ -982,6 +1071,29 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
         return out
     }
 
+    override fun listFoldersAndFonts(path: String): List<MediaEntry> {
+        val files = listRawWithAutoEncoding(path)
+        val baseRel = path.trim('/')
+        val out = mutableListOf<MediaEntry>()
+        for (f in files) {
+            if (f == null) continue
+            val name = f.name?.trimEnd('/') ?: continue
+            if (name.isEmpty() || name == "." || name == ".." || name.startsWith(".")) continue
+            val rel = if (baseRel.isEmpty()) name else "$baseRel/$name"
+            val mtime = f.timestamp?.timeInMillis ?: 0L
+            when {
+                f.isDirectory -> out.add(MediaEntry(name, rel, true, 0L, mtime))
+                SubtitleFontManager.isSupportedFontExt(name) -> {
+                    out.add(MediaEntry(name, rel, false, f.size.coerceAtLeast(0L), mtime))
+                }
+                f.isSymbolicLink && MediaFormats.extOf(name).isEmpty() -> {
+                    out.add(MediaEntry(name, rel, true, 0L, mtime))
+                }
+            }
+        }
+        return out
+    }
+
     override fun listSubtitles(dirPath: String): List<MediaEntry> {
         return try {
             val files = listRawWithAutoEncoding(dirPath)
@@ -1034,7 +1146,6 @@ class FtpMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
-        // 代理已掌握精确长度时直接跳过额外 SIZE 建连往返，大幅加速 Seek 重连
         val totalLen = if (knownLength > 0L) knownLength else getFileLength(path)
         return object : RandomAccessStream {
             private val stateLock = Any()
@@ -1377,6 +1488,19 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
         return out
     }
 
+    override fun listFoldersAndFonts(path: String): List<MediaEntry> {
+        val raw = propfind(path)
+        val out = mutableListOf<MediaEntry>()
+        for (item in raw) {
+            if (item.isDir) {
+                out.add(MediaEntry(item.name, item.relPath, true, 0L, item.lastModified))
+            } else if (SubtitleFontManager.isSupportedFontExt(item.name)) {
+                out.add(MediaEntry(item.name, item.relPath, false, item.size, item.lastModified))
+            }
+        }
+        return out
+    }
+
     override fun listSubtitles(dirPath: String): List<MediaEntry> {
         return try {
             propfind(dirPath)
@@ -1409,7 +1533,6 @@ class WebDavMediaSource(private val config: ShortcutItem) : MediaSource {
     }
 
     override fun openRandomAccess(path: String, knownLength: Long): RandomAccessStream {
-        // 代理已掌握精确长度时直接跳过额外 HEAD 请求，加速 Seek 重连
         val totalLen = if (knownLength > 0L) knownLength else getFileLength(path)
         val url = buildUrl(path, false)
         return object : RandomAccessStream {
