@@ -33,10 +33,27 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.io.File
 import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
+
+    private data class FontSourceOption(
+        val badge: String,
+        val badgeColor: Int,
+        val title: String,
+        val subtitle: String,
+        val shortcut: ShortcutItem,
+        val rootPath: String,
+        val startPath: String
+    )
+
+    private data class FontBrowserRow(
+        val isUp: Boolean = false,
+        val sourceOption: FontSourceOption? = null,
+        val entry: MediaEntry? = null
+    )
 
     private lateinit var qrConfigBtn: Button
     private lateinit var aboutBtn: Button
@@ -684,66 +701,6 @@ class MainActivity : Activity() {
         UiKit.showDarkDialog(dialog)
     }
 
-    private fun showDarkOptionPicker(
-        title: String,
-        options: List<String>,
-        selectedIdx: Int,
-        onPicked: (Int) -> Unit
-    ) {
-        val checkIcon = UiKit.createCheckIcon(this, 15)
-        val iconPx = UiKit.dp(this, 16)
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 10))
-        }
-
-        val listView = ListView(this).apply {
-            divider = null
-            selector = UiKit.listSelectorBg(this@MainActivity)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        container.addView(listView)
-
-        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
-            .setCustomTitle(UiKit.dialogTitleView(this, title))
-            .setView(container)
-            .create()
-
-        listView.adapter = object : ArrayAdapter<String>(this, 0, options) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val isSel = position == selectedIdx
-                val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(UiKit.dp(context, 12), UiKit.dp(context, 12), UiKit.dp(context, 12), UiKit.dp(context, 12))
-                }
-                row.addView(ImageView(context).apply {
-                    setImageDrawable(checkIcon)
-                    visibility = if (isSel) View.VISIBLE else View.INVISIBLE
-                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
-                        rightMargin = UiKit.dp(context, 10)
-                    }
-                })
-                row.addView(TextView(context).apply {
-                    text = getItem(position)
-                    textSize = 15f
-                    setTextColor(if (isSel) Color.parseColor("#80D8FF") else UiKit.TEXT_PRIMARY)
-                })
-                return row
-            }
-        }
-        listView.setOnItemClickListener { _, _, position, _ ->
-            dialog.dismiss()
-            onPicked(position)
-        }
-        UiKit.showDarkDialog(dialog)
-    }
-
     private fun showAddRemoteDialog(editing: ShortcutItem? = null) {
         val remoteTypes = listOf(SourceType.SMB, SourceType.FTP, SourceType.WEBDAV)
         val tabTitles = listOf(I18n.t("SMB 共享", "SMB Share"), "FTP", "WebDAV")
@@ -1151,6 +1108,382 @@ class MainActivity : Activity() {
         UiKit.showDarkDialog(dialog)
     }
 
+    private fun showFontImporterDialog(onFontInstalled: () -> Unit) {
+        val sources = mutableListOf<FontSourceOption>()
+        StorageHelper.detectStorageRoots(this).forEach { r ->
+            sources.add(
+                FontSourceOption(
+                    badge = if (r.isExternalUsb) I18n.t("U盘", "USB") else I18n.t("本地", "Local"),
+                    badgeColor = UiKit.ACCENT_GREEN,
+                    title = r.label,
+                    subtitle = r.path,
+                    shortcut = ShortcutItem(name = r.label, type = SourceType.LOCAL, path = r.path),
+                    rootPath = r.path,
+                    startPath = r.path
+                )
+            )
+        }
+        AppStore.getShortcuts(this)
+            .filter { it.type != SourceType.LOCAL }
+            .forEach { sc ->
+                val color = when (sc.type) {
+                    SourceType.SMB -> UiKit.ACCENT_BLUE
+                    SourceType.FTP -> Color.parseColor("#7E57C2")
+                    SourceType.WEBDAV -> Color.parseColor("#EF6C00")
+                    SourceType.LOCAL -> UiKit.ACCENT_GREEN
+                }
+                sources.add(
+                    FontSourceOption(
+                        badge = sc.type.displayName,
+                        badgeColor = color,
+                        title = sc.name,
+                        subtitle = sc.subtitle(),
+                        shortcut = sc,
+                        rootPath = "",
+                        startPath = sc.path.trim('/')
+                    )
+                )
+            }
+
+        if (sources.isEmpty()) {
+            Toast.makeText(
+                this,
+                I18n.t("未检测到可读存储或网络源，请先授权存储权限或连接网络源", "No storage or network source found"),
+                Toast.LENGTH_LONG
+            ).show()
+            requestStoragePermissions()
+            return
+        }
+
+        var activeSource: FontSourceOption? = null
+        var currentPath = ""
+        var isImporting = false
+        val loadGen = AtomicInteger(0)
+        val displayRows = mutableListOf<FontBrowserRow>()
+
+        val folderIcon = UiKit.createFolderIcon(this, 19)
+        val backIcon = UiKit.createBackIcon(this, 19)
+        val iconPx = UiKit.dp(this, 19)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(
+                UiKit.dp(this@MainActivity, 18),
+                UiKit.dp(this@MainActivity, 12),
+                UiKit.dp(this@MainActivity, 18),
+                UiKit.dp(this@MainActivity, 14)
+            )
+        }
+
+        val pathLabel = TextView(this).apply {
+            textSize = 13f
+            setTextColor(UiKit.ACCENT_BLUE)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 10))
+        }
+        container.addView(pathLabel)
+
+        val listView = ListView(this).apply {
+            selector = UiKit.listSelectorBg(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                UiKit.dp(this@MainActivity, 290)
+            )
+        }
+        container.addView(listView)
+
+        container.addView(TextView(this).apply {
+            text = I18n.t(
+                "支持 .ttf / .otf / .ttc（最大 50MB）。若安卓高版本未显示本机字体文件，请从网络源导入或使用首页【扫码配置】手机上传。",
+                "Supports .ttf / .otf / .ttc (max 50MB). If local fonts are hidden on Android 11+, import from Network or use [QR Config] on Home."
+            )
+            textSize = 11f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@MainActivity, 8), 0, UiKit.dp(this@MainActivity, 10))
+        })
+
+        val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
+            .setCustomTitle(UiKit.dialogTitleView(this, I18n.t("导入字幕字体", "Import Subtitle Font")))
+            .setView(container)
+            .create()
+
+        fun refreshAdapter() {
+            listView.adapter = object : ArrayAdapter<FontBrowserRow>(this, 0, displayRows) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val item = getItem(position)!!
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(
+                            UiKit.dp(context, 12),
+                            UiKit.dp(context, 10),
+                            UiKit.dp(context, 12),
+                            UiKit.dp(context, 10)
+                        )
+                    }
+                    when {
+                        item.isUp -> {
+                            row.addView(ImageView(context).apply {
+                                setImageDrawable(backIcon)
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                                layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                                    rightMargin = UiKit.dp(context, 10)
+                                }
+                            })
+                            row.addView(TextView(context).apply {
+                                text = I18n.t("返回上一级", "Up One Level")
+                                textSize = 15f
+                                setTextColor(UiKit.TEXT_PRIMARY)
+                            })
+                        }
+                        item.sourceOption != null -> {
+                            val opt = item.sourceOption
+                            row.addView(TextView(context).apply {
+                                text = opt.badge
+                                textSize = 11f
+                                setTextColor(Color.WHITE)
+                                background = UiKit.roundedBg(context, opt.badgeColor, 4)
+                                setPadding(UiKit.dp(context, 7), UiKit.dp(context, 2), UiKit.dp(context, 7), UiKit.dp(context, 2))
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { rightMargin = UiKit.dp(context, 10) }
+                            })
+                            val textCol = LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            }
+                            textCol.addView(TextView(context).apply {
+                                text = opt.title
+                                textSize = 15f
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                setTextColor(UiKit.TEXT_PRIMARY)
+                            })
+                            textCol.addView(TextView(context).apply {
+                                text = opt.subtitle
+                                textSize = 11f
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.MIDDLE
+                                setTextColor(UiKit.TEXT_SECONDARY)
+                            })
+                            row.addView(textCol)
+                        }
+                        item.entry != null -> {
+                            val e = item.entry
+                            if (e.isDirectory) {
+                                row.addView(ImageView(context).apply {
+                                    setImageDrawable(folderIcon)
+                                    scaleType = ImageView.ScaleType.FIT_CENTER
+                                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                                        rightMargin = UiKit.dp(context, 10)
+                                    }
+                                })
+                                row.addView(TextView(context).apply {
+                                    text = e.name
+                                    textSize = 15f
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                    setTextColor(UiKit.TEXT_PRIMARY)
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                            } else {
+                                row.addView(TextView(context).apply {
+                                    text = "Aa"
+                                    textSize = 11f
+                                    setTextColor(Color.WHITE)
+                                    background = UiKit.roundedBg(context, UiKit.ACCENT_BLUE, 4)
+                                    setPadding(UiKit.dp(context, 6), UiKit.dp(context, 2), UiKit.dp(context, 6), UiKit.dp(context, 2))
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply { rightMargin = UiKit.dp(context, 10) }
+                                })
+                                row.addView(TextView(context).apply {
+                                    text = e.name
+                                    textSize = 15f
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                                    setTextColor(Color.parseColor("#80D8FF"))
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                if (e.size > 0L) {
+                                    row.addView(TextView(context).apply {
+                                        text = MediaFormats.formatSize(e.size)
+                                        textSize = 12f
+                                        setTextColor(UiKit.TEXT_SECONDARY)
+                                        setPadding(UiKit.dp(context, 8), 0, 0, 0)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    return row
+                }
+            }
+        }
+
+        fun showRootSources() {
+            loadGen.incrementAndGet()
+            activeSource = null
+            currentPath = ""
+            pathLabel.setTextColor(UiKit.ACCENT_BLUE)
+            pathLabel.text = I18n.t(
+                "请选择字体来源（本机 / 外接 U 盘 / 已配置的网络源）",
+                "Select font source (Local / USB / Saved Network Sources)"
+            )
+            displayRows.clear()
+            sources.forEach { displayRows.add(FontBrowserRow(sourceOption = it)) }
+            refreshAdapter()
+        }
+
+        fun formatLocationText(src: FontSourceOption, path: String): String {
+            return if (src.shortcut.type == SourceType.LOCAL) {
+                path
+            } else {
+                val p = path.trim('/')
+                if (p.isBlank()) "${src.title} /" else "${src.title} /$p"
+            }
+        }
+
+        fun loadDirectory(src: FontSourceOption, path: String) {
+            val gen = loadGen.incrementAndGet()
+            activeSource = src
+            currentPath = path
+            pathLabel.setTextColor(UiKit.ACCENT_ORANGE)
+            pathLabel.text = I18n.t(
+                "正在读取目录：${formatLocationText(src, path)}...",
+                "Loading: ${formatLocationText(src, path)}..."
+            )
+            displayRows.clear()
+            displayRows.add(FontBrowserRow(isUp = true))
+            refreshAdapter()
+
+            Thread {
+                try {
+                    val mediaSource = MediaSourceFactory.create(src.shortcut)
+                    val raw = mediaSource.listFoldersAndFonts(path)
+                    val dirs = raw.filter { it.isDirectory }.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+                    val fonts = raw.filter { !it.isDirectory }.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+                    runOnUiThread {
+                        if (isFinishing || !dialog.isShowing || loadGen.get() != gen) return@runOnUiThread
+                        displayRows.clear()
+                        displayRows.add(FontBrowserRow(isUp = true))
+                        dirs.forEach { displayRows.add(FontBrowserRow(entry = it)) }
+                        fonts.forEach { displayRows.add(FontBrowserRow(entry = it)) }
+                        refreshAdapter()
+                        pathLabel.setTextColor(UiKit.ACCENT_BLUE)
+                        val loc = formatLocationText(src, path)
+                        pathLabel.text = if (dirs.isEmpty() && fonts.isEmpty()) {
+                            I18n.t("当前位置：$loc（无子目录或字体文件）", "Current: $loc (empty)")
+                        } else {
+                            I18n.t("当前位置：$loc（找到 ${fonts.size} 个字体）", "Current: $loc (${fonts.size} font(s))")
+                        }
+                    }
+                } catch (e: Throwable) {
+                    runOnUiThread {
+                        if (isFinishing || !dialog.isShowing || loadGen.get() != gen) return@runOnUiThread
+                        pathLabel.setTextColor(Color.parseColor("#EF9A9A"))
+                        pathLabel.text = I18n.t(
+                            "读取失败：${e.message ?: e.javaClass.simpleName}",
+                            "Failed to load: ${e.message ?: e.javaClass.simpleName}"
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        fun navigateUpOneLevel(): Boolean {
+            val src = activeSource ?: return false
+            if (src.shortcut.type == SourceType.LOCAL) {
+                val curTrim = currentPath.trimEnd('/')
+                val rootTrim = src.rootPath.trimEnd('/')
+                if (curTrim == rootTrim || curTrim.isEmpty()) {
+                    showRootSources()
+                } else {
+                    val parent = File(currentPath).parent ?: src.rootPath
+                    loadDirectory(src, parent)
+                }
+            } else {
+                val curClean = currentPath.trim('/')
+                if (curClean.isEmpty()) {
+                    showRootSources()
+                } else {
+                    val parent = MediaPathHelper.parentDir(src.shortcut.type, curClean)
+                    loadDirectory(src, parent)
+                }
+            }
+            return true
+        }
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            if (isImporting) return@setOnItemClickListener
+            val row = displayRows.getOrNull(position) ?: return@setOnItemClickListener
+            when {
+                row.isUp -> navigateUpOneLevel()
+                row.sourceOption != null -> {
+                    val opt = row.sourceOption
+                    loadDirectory(opt, opt.startPath)
+                }
+                row.entry != null -> {
+                    val src = activeSource ?: return@setOnItemClickListener
+                    val entry = row.entry
+                    if (entry.isDirectory) {
+                        loadDirectory(src, entry.path)
+                    } else {
+                        isImporting = true
+                        pathLabel.setTextColor(UiKit.ACCENT_ORANGE)
+                        pathLabel.text = I18n.t("正在导入字体：${entry.name}...", "Importing font: ${entry.name}...")
+                        Thread {
+                            val res = SubtitleFontManager.installFontFromMediaSource(
+                                context = this,
+                                source = MediaSourceFactory.create(src.shortcut),
+                                remotePath = entry.path,
+                                rawName = entry.name,
+                                knownLength = entry.size,
+                                autoApplyToCn = true
+                            )
+                            runOnUiThread {
+                                isImporting = false
+                                if (isFinishing) return@runOnUiThread
+                                Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                                if (dialog.isShowing) {
+                                    pathLabel.setTextColor(if (res.success) UiKit.ACCENT_GREEN else Color.parseColor("#EF9A9A"))
+                                    pathLabel.text = res.message
+                                }
+                                if (res.success) {
+                                    onFontInstalled()
+                                }
+                            }
+                        }.start()
+                    }
+                }
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(UiKit.tvButton(this, I18n.t("关闭", "Close"), normalColor = UiKit.ACCENT_BLUE) {
+            dialog.dismiss()
+        })
+        container.addView(btnRow)
+
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN) {
+                if (isImporting) return@setOnKeyListener true
+                if (navigateUpOneLevel()) return@setOnKeyListener true
+            }
+            false
+        }
+
+        showRootSources()
+        UiKit.showDarkDialog(dialog)
+    }
+
     private fun showQrConfigDialog() {
         webServer?.stop()
         val server = WebConfigServer(
@@ -1160,6 +1493,25 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     qrDialog?.dismiss()
                     openTemporaryRemote(readyRemote)
+                }
+            },
+            onFontChanged = { event, fontName ->
+                runOnUiThread {
+                    val msg = when (event) {
+                        "UPLOAD" -> I18n.t(
+                            "已收到并应用字体：${SubtitleFontManager.displayNameOf(fontName)}",
+                            "Font uploaded & applied: ${SubtitleFontManager.displayNameOf(fontName)}"
+                        )
+                        "APPLY" -> I18n.t(
+                            "已切换字幕字体：${SubtitleFontManager.labelForId(fontName)}",
+                            "Subtitle font applied: ${SubtitleFontManager.labelForId(fontName)}"
+                        )
+                        "DELETE" -> I18n.t("已删除自定义字体", "Custom font deleted")
+                        else -> ""
+                    }
+                    if (msg.isNotBlank()) {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         )
@@ -1202,8 +1554,8 @@ class MainActivity : Activity() {
 
         box.addView(TextView(this).apply {
             text = I18n.t(
-                "支持手机输入 SMB / FTP / WebDAV 并测试直达电视浏览。",
-                "Configure SMB / FTP / WebDAV on your phone and open directly on TV."
+                "支持手机配置 SMB / FTP / WebDAV，以及上传和管理字幕字体。",
+                "Configure SMB / FTP / WebDAV and upload or manage subtitle fonts on your phone."
             )
             textSize = 12f
             gravity = Gravity.CENTER
@@ -1273,7 +1625,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 16) }
+            ).apply { bottomMargin = UiKit.dp(this@MainActivity, 14) }
         }
         langRow.addView(TextView(this).apply {
             text = I18n.t("界面语言", "Language")
@@ -1342,7 +1694,7 @@ class MainActivity : Activity() {
         updateLangTabsUi()
         container.addView(langRow)
 
-        // 2. 缓冲设置（与「界面语言」「匿名使用统计」保持统一标题层级）
+        // 2. 缓冲设置
         val cacheHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1515,7 +1867,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = UiKit.dp(this@MainActivity, 16)
+                topMargin = UiKit.dp(this@MainActivity, 14)
                 bottomMargin = UiKit.dp(this@MainActivity, 2)
             }
         }
@@ -1649,6 +2001,66 @@ class MainActivity : Activity() {
             setTextColor(UiKit.TEXT_SECONDARY)
             setPadding(0, UiKit.dp(this@MainActivity, 4), 0, 0)
         })
+
+        // 4. 字幕字体（本地 / U盘 / 已配置的网络源导入；删除或手机上传走首页扫码配置）
+        val fontSummaryView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(UiKit.TEXT_SECONDARY)
+            setPadding(0, UiKit.dp(this@MainActivity, 4), 0, 0)
+        }
+
+        fun refreshFontSummary() {
+            val count = SubtitleFontManager.listFonts(this).size
+            val activeCn = SubtitleFontManager.labelForSelection(this, isEnglish = false)
+            fontSummaryView.text = if (count > 0) {
+                I18n.t(
+                    "已导入 $count 款自定义字体 · 当前中文：$activeCn（管理/删除或手机上传请用首页【扫码配置】）",
+                    "$count custom font(s) · Active CN: $activeCn (manage/delete or upload via [QR Config])"
+                )
+            } else {
+                I18n.t(
+                    "当前中文：$activeCn · 支持从本机、U盘或已配置网络源导入，也可用首页【扫码配置】手机上传",
+                    "Active CN: $activeCn · Import from Local/USB/Network or upload via [QR Config] on Home"
+                )
+            }
+        }
+
+        val fontRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = UiKit.dp(this@MainActivity, 14)
+                bottomMargin = UiKit.dp(this@MainActivity, 2)
+            }
+        }
+        fontRow.addView(TextView(this).apply {
+            text = I18n.t("字幕字体", "Subtitle Fonts")
+            textSize = 14f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            minWidth = labelMinW
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 12) }
+        })
+        fontRow.addView(
+            UiKit.tvButton(
+                this,
+                I18n.t("导入字体（本地 / U盘 / 网络）", "Import Font (Local / USB / Network)"),
+                normalColor = UiKit.BG_CARD
+            ) {
+                showFontImporterDialog { refreshFontSummary() }
+            }.apply {
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        container.addView(fontRow)
+        refreshFontSummary()
+        container.addView(fontSummaryView)
 
         val dialog = AlertDialog.Builder(this, UiKit.darkDialogTheme())
             .setCustomTitle(UiKit.dialogTitleView(this, I18n.t("播放器设置", "Player Settings")))
